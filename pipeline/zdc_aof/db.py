@@ -21,7 +21,7 @@ from .models import Agent, Fingerprint
 
 METHOD_VERSION = "v1"
 NETWORK_DAY_RETENTION_DAYS = 90
-OA, SHODAN = "offensive_agency", "shodan"
+OA, SHODAN, RIR = "offensive_agency", "shodan", "rir"
 
 #: Four numbers under 256 joined by dots. Not the tail of a longer dotted number on the left
 #: (1.2.3.4.5 is a version; static.1.2.3.4.example is a hostname with an address in it). On the right a dot is allowed when no digit follows it, so the
@@ -80,14 +80,18 @@ def scrub(text: str) -> str:
 
 def store_fetch(conn, run_id, source_id: str, endpoint: str, day: date, r: Response, *,
                 record_count: int | None = None, error: str | None = None,
-                keep_body: bool = True) -> None:
-    """Record one request. The body is kept only if asked AND it carries no address."""
+                keep_body: bool = True, not_kept_as: str = "carries_addresses") -> None:
+    """Record one request. The body is kept only if asked AND it carries no address.
+    `not_kept_as` names why a body we chose not to keep was dropped: host pages carry addresses,
+    and a registry file is a large public file archived by its publisher ('registry_file')."""
     err = error or r.error
     content_hash = r.content_hash
     stored, withheld = None, None
     if r.body is None:
         withheld = "no_body"
-    elif not keep_body or carries_addresses(r.body):
+    elif not keep_body:
+        withheld = not_kept_as
+    elif carries_addresses(r.body):
         withheld = "carries_addresses"
     else:
         stored = content_hash
@@ -168,15 +172,26 @@ def upsert_rules(conn, framework: str, rules: list[Fingerprint], day: date) -> t
     return len({f.query for f in rules} - known), retired
 
 
-def upsert_network_names(conn, orgs: dict[int, str], day: date) -> None:
+def upsert_network_names(conn, orgs: dict[int, str], day: date,
+                         registered: dict[int, tuple[str, str]] | None = None) -> None:
+    """Name every network with consoles today and, where a registry file was read, record where
+    it is registered. A network the registries did not answer for this run keeps what it had: a
+    registry that failed today says nothing about where a network is registered."""
     if not orgs:
         return
+    registered = registered or {}
     with conn.cursor() as cur:
         cur.executemany(
-            """insert into aof_core.network_names as n (asn, org, last_seen_day) values (%s,%s,%s)
+            """insert into aof_core.network_names as n (asn, org, last_seen_day, rir, registered_cc, registry_day)
+               values (%s,%s,%s,%s,%s,%s)
                on conflict (asn) do update set org = excluded.org,
-                   last_seen_day = greatest(n.last_seen_day, excluded.last_seen_day)""",
-            [(asn, org, day) for asn, org in sorted(orgs.items())])
+                   last_seen_day = greatest(n.last_seen_day, excluded.last_seen_day),
+                   rir = coalesce(excluded.rir, n.rir),
+                   registered_cc = coalesce(excluded.registered_cc, n.registered_cc),
+                   registry_day = coalesce(excluded.registry_day, n.registry_day)""",
+            [(asn, org, day, *(registered[asn] if asn in registered else (None, None)),
+              day if asn in registered else None)
+             for asn, org in sorted(orgs.items())])
 
 
 # ---- derived ------------------------------------------------------------------

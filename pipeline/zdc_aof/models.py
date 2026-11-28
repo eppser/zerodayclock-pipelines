@@ -329,3 +329,57 @@ def parse_timeline(data) -> tuple[list[tuple[date, str, int]], list[date]]:
             if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
                 out.append((d, slug, v))
     return out, days
+
+
+# ---- where a network is registered (RIR delegation files) ------------------------
+
+#: The five registries' daily extended delegation files (NRO format). asn rows only.
+REGISTRY_URLS = {
+    "afrinic": "https://ftp.afrinic.net/pub/stats/afrinic/delegated-afrinic-extended-latest",
+    "apnic": "https://ftp.apnic.net/stats/apnic/delegated-apnic-extended-latest",
+    "arin": "https://ftp.arin.net/pub/stats/arin/delegated-arin-extended-latest",
+    "lacnic": "https://ftp.lacnic.net/pub/stats/lacnic/delegated-lacnic-extended-latest",
+    "ripencc": "https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-extended-latest",
+}
+_CC = re.compile(r"^[A-Z]{2}$")
+
+
+@dataclass
+class Registry:
+    rir: str
+    serial: str | None                               # the file's own date stamp, YYYYMMDD
+    asns: dict[int, str]                             # AS number -> registrant country
+
+
+def parse_registry(rir: str, body: bytes | None) -> Registry | None:
+    """One RIR's extended delegation file -> the country of every AS number it has delegated.
+
+    Format (NRO): a version line `2|rir|serial|...`, summary lines `rir|*|asn|*|count|summary`,
+    then records `rir|CC|asn|start|count|date|status[|opaque]`. Only allocated and assigned asn
+    records count: `available` and `reserved` blocks carry ZZ or nothing and say nobody holds the
+    number. A range record (count > 1) covers every number in it, capped so a malformed count
+    cannot allocate gigabytes. A file whose header does not name this RIR is refused (None):
+    one registry's file filed under another's name would put networks in the wrong countries."""
+    if not body:
+        return None
+    text = body.decode("utf-8", errors="replace")
+    serial, header_ok, asns = None, False, {}
+    for line in text.splitlines():
+        if not line or line[0] == "#":
+            continue
+        p = line.strip().split("|")
+        if not header_ok:
+            if len(p) >= 3 and p[0].replace(".", "").isdigit():      # version line: 2|apnic|20261128|...
+                header_ok = p[1] == rir
+                serial = p[2] if re.fullmatch(r"\d{8}", p[2]) else None
+                if not header_ok:
+                    return None
+            continue
+        if len(p) < 7 or p[0] != rir or p[2] != "asn" or not p[3].isdigit() or not p[4].isdigit():
+            continue
+        if p[6] not in ("allocated", "assigned") or not _CC.match(p[1]) or p[1] == "ZZ":
+            continue
+        start, count = int(p[3]), min(int(p[4]), 100_000)
+        for a in range(start, start + count):
+            asns[a] = p[1]
+    return Registry(rir, serial, asns) if header_ok else None

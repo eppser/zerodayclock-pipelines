@@ -145,10 +145,29 @@ def conn():
         clean(k)
 
 
-def go(oa=None, shodan=None, today=TODAY, both=True):
+class FakeRegistries:
+    """The five RIR files, shrunk: 64500 is registered in CN although offensive.agency places its
+    consoles in the US and HK. `down` names registries that answer 503."""
+    ROWS = {"apnic": "apnic|CN|asn|64500|1|20080201|allocated|X", "ripencc": "ripencc|DE|asn|64501|1|19940101|allocated|Y",
+            "arin": "arin|US|asn|64502|1|20000101|assigned|Z", "lacnic": "lacnic|BR|asn|64503|1|20000101|allocated|W",
+            "afrinic": "afrinic|ZA|asn|64504|1|20000101|allocated|V"}
+
+    def __init__(self, down=()):
+        self.down, self.requests = set(down), 0
+
+    def get(self, url):
+        self.requests += 1
+        rir = next(k for k, u in models.REGISTRY_URLS.items() if u == url)
+        if rir in self.down:
+            return resp(None, 503, "HTTP 503: unavailable", url=url)
+        return resp(f"2|{rir}|20261128|5|19830613|20261127|+0000\n{self.ROWS[rir]}\n".encode(), url=url)
+
+
+def go(oa=None, shodan=None, today=TODAY, both=True, registries=None):
     oa = oa if oa is not None or not both else FakeOA()
     shodan = shodan if shodan is not None or not both else FakeShodan()
-    return aof_run.run(oa, shodan, CFG, psycopg.connect(DSN), trigger="test", today=today, secrets=(KEY,))
+    return aof_run.run(oa, shodan, CFG, psycopg.connect(DSN), trigger="test", today=today, secrets=(KEY,),
+                       registries=registries)
 
 
 def q(conn, sql, *a):
@@ -410,7 +429,8 @@ def test_the_document_carries_per_network_aggregates_from_both_sources(conn):
     assert d["method"]["version"] == db.METHOD_VERSION and d["censored_at"] == str(D)
     assert [(f["slug"], f["oa"], f["shodan"], f["rules"]) for f in d["frameworks"]] == [("artex", 4, 35, 2), ("pentagi", 2, 8, 1)]
     assert {s["id"]: (s["unit"], s["attribution"]) for s in d["sources"]} == {
-        "offensive_agency": ("addresses", "offensive.agency, data by ONYPHE"), "shodan": ("services", "Shodan")}
+        "offensive_agency": ("addresses", "offensive.agency, data by ONYPHE"), "shodan": ("services", "Shodan"),
+        "rir": ("registrations", "RIRs")}
     nodes = {n["a"]: n for n in d["nodes"]}
     assert set(nodes) == {64500, 64501, 64502}                                   # asn 0 is counted in `unplaced`, not drawn
     a = nodes[64500]
@@ -582,3 +602,36 @@ def test_the_document_counts_live_rules_and_takes_the_country_from_the_source(co
     assert {f["slug"]: f["rules"] for f in d["frameworks"]}["artex"] == 1       # the retired rule is not counted
     a = {n["a"]: n for n in d["nodes"]}[64500]
     assert a["cc"] == "HK"          # the source's majority stated country: not the reference's US, not the blank group
+
+
+# ---- where a network is registered ----------------------------------------------------
+
+def test_each_network_is_given_the_country_its_registry_names(conn):
+    assert go(registries=FakeRegistries()) == 0
+    names = {a: (r, cc, str(d)) for a, r, cc, d in q(conn, "select asn, rir, registered_cc, registry_day from aof_core.network_names")}
+    assert names == {64500: ("apnic", "CN", str(D)), 64501: ("ripencc", "DE", str(D))}
+    nodes = {n["a"]: n for n in doc(conn)["nodes"]}
+    assert (nodes[64500]["cc"], nodes[64500]["rc"]) == ("US", "CN")     # consoles in the US, network registered in CN
+    assert nodes[64501]["rc"] == "DE" and nodes[64502]["rc"] is None     # Shodan-only: never named, so no registry row
+
+
+def test_registry_files_are_recorded_and_not_kept(conn):
+    go(registries=FakeRegistries())
+    rows = q(conn, """select endpoint, ok, body_withheld, stored_hash is null, record_count
+                        from aof_raw.fetches where source_id = 'rir' order by endpoint""")
+    assert rows == [(f"registry:{r}", True, "registry_file", True, 1)
+                    for r in ("afrinic", "apnic", "arin", "lacnic", "ripencc")]
+
+
+def test_a_registry_that_fails_warns_and_its_networks_keep_their_country(conn):
+    assert go(registries=FakeRegistries()) == 0
+    assert go(registries=FakeRegistries(down={"apnic"})) == 0            # a label going stale does not fail the run
+    assert q(conn, "select registered_cc, registry_day from aof_core.network_names where asn = 64500") == [("CN", D)]
+    run = q(conn, "select notes from raw.pipeline_runs where pipeline = 'aof' order by started_at desc limit 1")
+    assert run and q(conn, """select count(*) from aof_raw.fetches where source_id = 'rir' and endpoint = 'registry:apnic'
+                               and not ok""") == [(1,)]
+
+
+def test_a_network_never_registered_has_no_half_record(conn):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        conn.execute("insert into aof_core.network_names (asn, org, last_seen_day, rir) values (64999, 'x', %s, 'apnic')", (D,))
