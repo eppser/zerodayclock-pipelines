@@ -333,13 +333,22 @@ def parse_timeline(data) -> tuple[list[tuple[date, str, int]], list[date]]:
 
 # ---- where a network is registered (RIR delegation files) ------------------------
 
-#: The five registries' daily extended delegation files (NRO format). asn rows only.
+#: The five registries' daily extended delegation files (NRO format), asn rows only: each
+#: registry's own server first, then a copy another registry mirrors. AFRINIC's server drops the
+#: TLS handshake from GitHub's runners (measured 2026-11-28, three attempts over 101 s) while RIPE
+#: and APNIC serve its current file. `parse_registry` refuses a file whose header names another
+#: registry, so a mirror cannot put networks in the wrong registry's countries.
 REGISTRY_URLS = {
-    "afrinic": "https://ftp.afrinic.net/pub/stats/afrinic/delegated-afrinic-extended-latest",
-    "apnic": "https://ftp.apnic.net/stats/apnic/delegated-apnic-extended-latest",
-    "arin": "https://ftp.arin.net/pub/stats/arin/delegated-arin-extended-latest",
-    "lacnic": "https://ftp.lacnic.net/pub/stats/lacnic/delegated-lacnic-extended-latest",
-    "ripencc": "https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-extended-latest",
+    "afrinic": ("https://ftp.afrinic.net/pub/stats/afrinic/delegated-afrinic-extended-latest",
+                "https://ftp.ripe.net/pub/stats/afrinic/delegated-afrinic-extended-latest"),
+    "apnic": ("https://ftp.apnic.net/stats/apnic/delegated-apnic-extended-latest",
+              "https://ftp.ripe.net/pub/stats/apnic/delegated-apnic-extended-latest"),
+    "arin": ("https://ftp.arin.net/pub/stats/arin/delegated-arin-extended-latest",
+             "https://ftp.ripe.net/pub/stats/arin/delegated-arin-extended-latest"),
+    "lacnic": ("https://ftp.lacnic.net/pub/stats/lacnic/delegated-lacnic-extended-latest",
+               "https://ftp.ripe.net/pub/stats/lacnic/delegated-lacnic-extended-latest"),
+    "ripencc": ("https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-extended-latest",
+                "https://ftp.apnic.net/stats/ripe-ncc/delegated-ripencc-extended-latest"),
 }
 _CC = re.compile(r"^[A-Z]{2}$")
 

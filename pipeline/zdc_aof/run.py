@@ -103,7 +103,8 @@ def main(argv: list[str] | None = None) -> int:
             log.error("%s", e)
             return 2
     oa = OffensiveAgency(Http(OA_INTERVAL, deadline_seconds=SOURCE_BUDGET_SECONDS)) if db.OA in sources else None
-    registries = Http(0.0, timeout=120, deadline_seconds=REGISTRY_BUDGET_SECONDS) if oa else None
+    # One attempt per URL: the retry is the mirror (see models.REGISTRY_URLS).
+    registries = Http(0.0, timeout=90, retries=1, deadline_seconds=REGISTRY_BUDGET_SECONDS) if oa else None
     conn = None if args.dry_run else psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=60)
     return run(oa, shodan, cfg, conn, trigger=args.trigger, report_path=args.report,
                secrets=(os.environ.get("SHODAN_API_KEY", ""),), registries=registries)
@@ -342,17 +343,22 @@ def lookup_registries(http: Http, conn, run_id, facts: Facts, day: date,
     is recorded under source 'rir'; the files themselves are not kept (see 0206)."""
     facts.rir_files = {}
     found: dict[int, tuple[str, str]] = {}
-    for rir, url in models.REGISTRY_URLS.items():
-        r = http.get(url)
-        reg = models.parse_registry(rir, r.body) if r.error is None else None
-        err = r.error or (None if reg else "not a delegation file of this registry")
-        if err:
+    for rir, urls in models.REGISTRY_URLS.items():
+        reg = None
+        for i, url in enumerate(urls):
+            r = http.get(url)
+            reg = models.parse_registry(rir, r.body) if r.error is None else None
+            err = r.error or (None if reg else "not a delegation file of this registry")
+            _store(conn, run_id, db.RIR, f"registry:{rir}" + (":mirror" if i else ""), day, r,
+                   record_count=len(reg.asns) if reg else None,
+                   error=db.scrub(redact(err))[:200] if err else None,
+                   keep_body=False, not_kept_as="registry_file")
+            if reg is not None:
+                break
             facts.rir_errors[rir] = db.scrub(redact(err))[:200]
-        _store(conn, run_id, db.RIR, f"registry:{rir}", day, r,
-               record_count=len(reg.asns) if reg else None, error=facts.rir_errors.get(rir),
-               keep_body=False, not_kept_as="registry_file")
         if reg is None:
             continue
+        facts.rir_errors.pop(rir, None)          # answered by its mirror: not a failure
         facts.rir_files[rir] = len(reg.asns)
         for asn in orgs:
             if asn in reg.asns:

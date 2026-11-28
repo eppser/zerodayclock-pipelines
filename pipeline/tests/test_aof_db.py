@@ -152,13 +152,13 @@ class FakeRegistries:
             "arin": "arin|US|asn|64502|1|20000101|assigned|Z", "lacnic": "lacnic|BR|asn|64503|1|20000101|allocated|W",
             "afrinic": "afrinic|ZA|asn|64504|1|20000101|allocated|V"}
 
-    def __init__(self, down=()):
-        self.down, self.requests = set(down), 0
+    def __init__(self, down=(), primary_down=()):
+        self.down, self.primary_down, self.requests = set(down), set(primary_down), 0
 
     def get(self, url):
         self.requests += 1
-        rir = next(k for k, u in models.REGISTRY_URLS.items() if u == url)
-        if rir in self.down:
+        rir = next(k for k, us in models.REGISTRY_URLS.items() if url in us)
+        if rir in self.down or (rir in self.primary_down and url == models.REGISTRY_URLS[rir][0]):
             return resp(None, 503, "HTTP 503: unavailable", url=url)
         return resp(f"2|{rir}|20261128|5|19830613|20261127|+0000\n{self.ROWS[rir]}\n".encode(), url=url)
 
@@ -620,7 +620,16 @@ def test_registry_files_are_recorded_and_not_kept(conn):
     rows = q(conn, """select endpoint, ok, body_withheld, stored_hash is null, record_count
                         from aof_raw.fetches where source_id = 'rir' order by endpoint""")
     assert rows == [(f"registry:{r}", True, "registry_file", True, 1)
-                    for r in ("afrinic", "apnic", "arin", "lacnic", "ripencc")]
+                    for r in ("afrinic", "apnic", "arin", "lacnic", "ripencc")]      # mirrors not asked
+
+
+def test_a_registry_whose_own_server_fails_is_read_from_its_mirror(conn):
+    assert go(registries=FakeRegistries(primary_down={"apnic"})) == 0
+    assert q(conn, "select registered_cc from aof_core.network_names where asn = 64500") == [("CN",)]
+    assert q(conn, """select endpoint, ok from aof_raw.fetches where source_id = 'rir' and endpoint like 'registry:apnic%%'
+                      order by endpoint""") == [("registry:apnic", False), ("registry:apnic:mirror", True)]
+    run = q(conn, "select ok from raw.pipeline_runs where pipeline = 'aof' order by started_at desc limit 1")
+    assert run == [(True,)]
 
 
 def test_a_registry_that_fails_warns_and_its_networks_keep_their_country(conn):
