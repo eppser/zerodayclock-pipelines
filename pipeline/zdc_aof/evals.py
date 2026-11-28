@@ -41,6 +41,11 @@ class Facts:
     oa_rules: dict[str, int] = field(default_factory=dict)       # framework -> rules published
     oa_timeline_days: list[date] = field(default_factory=list)
     oa_withheld_unexpected: list[str] = field(default_factory=list)
+    # where networks are registered (the five RIR files); None = not looked up this run
+    rir_files: dict[str, int] | None = None               # rir -> AS numbers its file lists
+    rir_errors: dict[str, str] = field(default_factory=dict)
+    networks_named: int = 0                               # networks with consoles today
+    networks_registered: int = 0                          # ... of which a registry names the country
     # ---- Shodan
     sh_info_status: int = 0
     sh_plan: str | None = None
@@ -285,8 +290,26 @@ def check_no_address_in_report(f: Facts) -> EvalResult:
                       else "an IP address is present in the run report", {})
 
 
+def check_registry(f: Facts) -> EvalResult:
+    """Where each network is registered colours the atlas view. A missing file leaves that
+    registry's networks with the country they had (or none, for a new one), so this WARNS rather
+    than blocks the day's counts: a label going stale is not a wrong count."""
+    if f.rir_files is None:
+        return EvalResult("registry", WARN, True, "registries not looked up this run", {})
+    thin = sorted(r for r, n in f.rir_files.items() if n < 100)
+    share = f.networks_registered / f.networks_named if f.networks_named else 1.0
+    ok = not f.rir_errors and not thin and len(f.rir_files) == 5 and share >= 0.95
+    return EvalResult("registry", WARN, ok,
+                      f"{len(f.rir_files)} of 5 registry files read; {f.networks_registered:,} of "
+                      f"{f.networks_named:,} networks with a registered country ({share:.0%})"
+                      + (f"; failed: {', '.join(sorted(f.rir_errors))}" if f.rir_errors else "")
+                      + (f"; too few AS numbers in: {', '.join(thin)}" if thin else ""),
+                      {"files": f.rir_files, "errors": f.rir_errors, "share": round(share, 4)})
+
+
 OA_CHECKS = (check_oa_reachable, check_oa_fresh, check_oa_snapshot_consistent, check_oa_endpoints,
-             check_oa_hosts_complete, check_oa_counts_agree, check_oa_rules, check_oa_timeline)
+             check_oa_hosts_complete, check_oa_counts_agree, check_oa_rules, check_oa_timeline,
+             check_registry)
 SHODAN_CHECKS = (check_shodan_reachable, check_shodan_rules, check_shodan_not_empty,
                  check_shodan_anchor, check_shodan_facets)
 COMMON_CHECKS = (check_persisted, check_bodies_kept, check_storage)

@@ -20,6 +20,10 @@ EACH SOURCE KEEPS ITS OWN DAY. offensive.agency's rows are filed under the day i
 (`ref_day`), so a stale source re-writes the same day and never mints a new one. Shodan's are
 filed under the UTC date of this run.
 
+WHERE A NETWORK IS REGISTERED comes from the five RIR delegation files, read once per run with
+the offensive.agency collection (source 'rir'). It labels networks; it is not a count, so a
+registry that fails warns and the networks it covers keep the country they had.
+
 THE LOG AND THE REPORT ARE PUBLIC. They carry per-framework totals and check results. No
 address, no network, no network name.
 """
@@ -58,6 +62,8 @@ OA_INTERVAL = 0.5
 #: Time budget per source. Both together stay under the workflow's 20-minute job limit, so the
 #: run always reaches the point where it records how it ended.
 SOURCE_BUDGET_SECONDS = 420
+#: The five registry files together: about 40 MB, normally under a minute.
+REGISTRY_BUDGET_SECONDS = 240
 
 
 def safe_error(exc: BaseException) -> str:
@@ -97,13 +103,14 @@ def main(argv: list[str] | None = None) -> int:
             log.error("%s", e)
             return 2
     oa = OffensiveAgency(Http(OA_INTERVAL, deadline_seconds=SOURCE_BUDGET_SECONDS)) if db.OA in sources else None
+    registries = Http(0.0, timeout=120, deadline_seconds=REGISTRY_BUDGET_SECONDS) if oa else None
     conn = None if args.dry_run else psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=60)
     return run(oa, shodan, cfg, conn, trigger=args.trigger, report_path=args.report,
-               secrets=(os.environ.get("SHODAN_API_KEY", ""),))
+               secrets=(os.environ.get("SHODAN_API_KEY", ""),), registries=registries)
 
 
 def run(oa, shodan, cfg: models.Config, conn, *, trigger: str = "manual", report_path: str | None = None,
-        today: date | None = None, secrets: tuple[str, ...] = ()) -> int:
+        today: date | None = None, secrets: tuple[str, ...] = (), registries: Http | None = None) -> int:
     t_start = time.monotonic()
     today = today or datetime.now(timezone.utc).date()
     for secret in secrets:
@@ -121,7 +128,8 @@ def run(oa, shodan, cfg: models.Config, conn, *, trigger: str = "manual", report
             if client is None:
                 continue
             try:
-                report[name] = collect(client, cfg, conn, run_id, facts)
+                extra = {"registries": registries} if name == db.OA else {}
+                report[name] = collect(client, cfg, conn, run_id, facts, **extra)
                 if conn:
                     conn.commit()
             except Exception as exc:  # noqa: BLE001 - one source must not take the other down
@@ -207,7 +215,8 @@ def _store(conn, *a, **k) -> None:
 
 # ---- offensive.agency ----------------------------------------------------------
 
-def collect_offensive_agency(oa: OffensiveAgency, cfg: models.Config, conn, run_id, facts: Facts) -> dict:
+def collect_offensive_agency(oa: OffensiveAgency, cfg: models.Config, conn, run_id, facts: Facts,
+                             registries: Http | None = None) -> dict:
     out: dict = {}
 
     def fetch(endpoint: str, path: str, day: date, *, keep: bool = True, **params):
@@ -287,10 +296,16 @@ def collect_offensive_agency(oa: OffensiveAgency, cfg: models.Config, conn, run_
     env = fetch("status:after", "status", day)
     facts.oa_status_after = models.parse_status(env[1]) if env else None
 
+    # ---- 6. where each of today's networks is registered
+    registered = lookup_registries(registries, conn, run_id, facts, day, agg.orgs) if registries else {}
+    if facts.rir_files is not None:
+        out["registry"] = {"files": facts.rir_files, "networks": facts.networks_named,
+                           "registered": facts.networks_registered}
+
     out.update({"requests": facts.oa_requests, "addresses": agg.records,
                 "active": {k: v for k, v in sorted(agg.active.items(), key=lambda kv: -kv[1])}})
 
-    # ---- 6. derived rows, only from a source that passed its checks
+    # ---- 7. derived rows, only from a source that passed its checks
     failed = [r.name for r in (c(facts) for c in evals.OA_CHECKS) if r.blocking]
     if failed:
         log.warning("offensive.agency: not stored, failed %s", ", ".join(failed))
@@ -312,13 +327,39 @@ def collect_offensive_agency(oa: OffensiveAgency, cfg: models.Config, conn, run_
         out.update({"rules_new": new_rules, "rules_retired": retired})
         facts.stored_rows += db.replace_day(conn, run_id, db.OA, day, day, framework_values=fw_values,
                                             network_values=dict(agg.by_network))
-        db.upsert_network_names(conn, agg.orgs, day)
+        db.upsert_network_names(conn, agg.orgs, day, registered)
         out["timeline_rows_changed"] = db.upsert_timeline(conn, run_id, timeline_rows, day)
     else:
         facts.stored_rows += computed
     out["stored_day"] = str(day)
     log.info("offensive.agency: %s addresses across %s frameworks for %s", agg.records, len(agg.active), day)
     return out
+
+
+def lookup_registries(http: Http, conn, run_id, facts: Facts, day: date,
+                      orgs: dict[int, str]) -> dict[int, tuple[str, str]]:
+    """Read the five RIR files and return (rir, country) for each network in `orgs`. Each request
+    is recorded under source 'rir'; the files themselves are not kept (see 0206)."""
+    facts.rir_files = {}
+    found: dict[int, tuple[str, str]] = {}
+    for rir, url in models.REGISTRY_URLS.items():
+        r = http.get(url)
+        reg = models.parse_registry(rir, r.body) if r.error is None else None
+        err = r.error or (None if reg else "not a delegation file of this registry")
+        if err:
+            facts.rir_errors[rir] = db.scrub(redact(err))[:200]
+        _store(conn, run_id, db.RIR, f"registry:{rir}", day, r,
+               record_count=len(reg.asns) if reg else None, error=facts.rir_errors.get(rir),
+               keep_body=False, not_kept_as="registry_file")
+        if reg is None:
+            continue
+        facts.rir_files[rir] = len(reg.asns)
+        for asn in orgs:
+            if asn in reg.asns:
+                found[asn] = (rir, reg.asns[asn])
+    facts.networks_named, facts.networks_registered = len(orgs), len(found)
+    log.info("registries: %s files read, %s of %s networks placed", len(facts.rir_files), len(found), len(orgs))
+    return found
 
 
 # ---- Shodan ------------------------------------------------------------------

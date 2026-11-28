@@ -413,3 +413,58 @@ def test_a_withheld_profile_is_reported_without_failing_and_a_withheld_structura
     f.oa_withheld_unexpected.append("stats")
     r = evals.check_bodies_kept(f)
     assert not r.passed and not r.blocking and "stats" in r.summary
+
+
+# ---- where a network is registered ------------------------------------------------
+
+APNIC = b"""2|apnic|20261128|80000|19830613|20261127|+1000
+# a comment
+apnic|*|asn|*|5|summary
+apnic|CN|asn|132203|1|20120313|allocated|A919872E
+apnic|CN|asn|45056|60|20080201|allocated|A9162E3D
+apnic|ZZ|asn|64000|1||reserved|
+apnic||asn|64001|1||available|
+apnic|AU|asn|9999|1|20000101|assigned
+ripencc|DE|asn|3320|1|19940101|allocated|X
+"""
+
+
+def test_a_registry_file_maps_every_delegated_asn_to_its_country():
+    reg = models.parse_registry("apnic", APNIC)
+    assert reg.serial == "20261128"
+    assert reg.asns[132203] == "CN"
+    assert reg.asns[45090] == "CN" and reg.asns[45102] == "CN" and 45116 not in reg.asns   # a 60-number range
+    assert reg.asns[9999] == "AU"                    # 'assigned' counts as well as 'allocated'
+    assert 64000 not in reg.asns and 64001 not in reg.asns   # reserved and available say nobody holds it
+    assert 3320 not in reg.asns                      # another registry's row inside this file is ignored
+
+
+def test_a_registry_file_under_the_wrong_name_or_garbage_is_refused():
+    assert models.parse_registry("arin", APNIC) is None
+    assert models.parse_registry("apnic", b"<html>maintenance</html>") is None
+    assert models.parse_registry("apnic", b"") is None and models.parse_registry("apnic", None) is None
+
+
+def test_a_malformed_range_cannot_run_away():
+    reg = models.parse_registry("apnic", b"2|apnic|20261128|1|1|1|+1000\napnic|CN|asn|1|4000000000|20000101|allocated\n")
+    assert len(reg.asns) == 100_000
+
+
+def _registry_facts(**kw) -> evals.Facts:
+    f = healthy()
+    f.rir_files = {"afrinic": 2000, "apnic": 20000, "arin": 30000, "lacnic": 12000, "ripencc": 40000}
+    f.networks_named, f.networks_registered = 600, 598
+    for k, v in kw.items():
+        setattr(f, k, v)
+    return f
+
+
+def test_the_registry_check_passes_on_a_full_lookup_and_warns_without_blocking_otherwise():
+    assert evals.check_registry(_registry_facts()).passed
+    assert evals.check_registry(healthy()).passed                           # not looked up: nothing to judge
+    for broken in (dict(rir_errors={"arin": "HTTP 503"}),
+                   dict(rir_files={"apnic": 20000, "arin": 30000, "lacnic": 1, "ripencc": 4, "afrinic": 9}),
+                   dict(rir_files={"apnic": 20000}),
+                   dict(networks_registered=500)):
+        r = evals.check_registry(_registry_facts(**broken))
+        assert not r.passed and not r.blocking, broken
