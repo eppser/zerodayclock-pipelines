@@ -59,8 +59,9 @@ OA_KEPT = ("timeline", "stats", "clusters", "c2", "map", "facets")
 OA_HOST_PAGE = 5000
 OA_MAX_HOST_PAGES = 40           # 200,000 addresses: far above today's ~5,600, and a stop for a looping `next`
 OA_INTERVAL = 0.5
-#: Time budget per source. Both together stay under the workflow's 20-minute job limit, so the
-#: run always reaches the point where it records how it ended.
+#: Time budget per source, counted from that source's own first request (client.Http). All three
+#: (420 + 240 + 420 s = 18 min) stay under the ingest job's 25-minute limit, so the run always
+#: reaches the point where it records how it ended.
 SOURCE_BUDGET_SECONDS = 420
 #: The five registry files together: about 40 MB, normally under a minute.
 REGISTRY_BUDGET_SECONDS = 240

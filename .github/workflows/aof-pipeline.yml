@@ -65,7 +65,7 @@ jobs:
   ingest:
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25   # budgets 420 + 240 + 420 s, each from its own first request, + install and writes
     environment: ${{ github.event.inputs.environment || 'staging' }}
     defaults:
       run:

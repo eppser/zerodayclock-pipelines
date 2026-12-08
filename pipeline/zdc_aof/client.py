@@ -73,15 +73,23 @@ class Http:
 
     `deadline_seconds` bounds the whole client, not one request: past it every call answers
     with an error instead of going out, so a slow source cannot run the job into its timeout
-    with the run row left unfinished."""
+    with the run row left unfinished.
+
+    The budget starts at the client's FIRST request, not when it is built (2026-12-08). All
+    three clients are built at start-up and Shodan runs last, so a clock started at
+    construction spent Shodan's 420 s on offensive.agency and the registries: when those took
+    6.5-8.5 minutes, Shodan was left 36 s or nothing, and 5 of 6 runs from 2026-12-03 failed
+    `shodan_rules_answered` with "time budget ... used up"."""
 
     def __init__(self, min_interval: float, *, opener=None, sleep=time.sleep, timeout: int = 45,
-                 retries: int = 3, deadline_seconds: float | None = None):
+                 retries: int = 3, deadline_seconds: float | None = None, clock=time.monotonic):
         self.min_interval = min_interval
         self.timeout = timeout
         self.retries = retries
         self._open = opener or _OPENER.open
-        self._deadline = None if deadline_seconds is None else time.monotonic() + deadline_seconds
+        self._clock = clock
+        self._budget = deadline_seconds
+        self._deadline: float | None = None
         self._sleep = sleep
         self._last = 0.0
         self.requests = 0
@@ -92,8 +100,10 @@ class Http:
         requested = datetime.now(timezone.utc)
         error = None
         status = 0
+        if self._budget is not None and self._deadline is None:
+            self._deadline = self._clock() + self._budget
         for attempt in range(1, self.retries + 1):
-            if self._deadline is not None and time.monotonic() > self._deadline:
+            if self._deadline is not None and self._clock() > self._deadline:
                 error = "the run's time budget for this source is used up; request not sent"
                 break
             wait = self.min_interval - (time.monotonic() - self._last)

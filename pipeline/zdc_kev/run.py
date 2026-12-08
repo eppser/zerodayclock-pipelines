@@ -203,6 +203,9 @@ def main(argv: list[str] | None = None) -> int:
     withdrawn_by_decision = db.apply_assertion_withdrawals(conn)
     if withdrawn_by_decision:
         log.info("applied %d recorded assertion withdrawal(s)", withdrawn_by_decision)
+    withdrawn_by_source = db.apply_source_declared_withdrawals(conn)
+    if withdrawn_by_source:
+        log.info("withdrew %d assertion(s) their own source marks not exploited", withdrawn_by_source)
     rows = db.rebuild_consolidated(conn, CONSOLIDATION_METHOD, censored_at, run_id)
     log.info("consolidated %d vulnerabilities", rows)
     pairs = db.rebuild_source_agreement(conn, AGREEMENT_METHOD, censored_at)

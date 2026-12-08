@@ -82,6 +82,7 @@ def run(client, downloads, ecosystems, args, token) -> int:
     errors: dict[str, str] = {}
     counts: dict[str, int] = {}
     incomplete: dict[str, str] = {}
+    not_entitled: list[str] = []
     went_empty: list[str] = []
     parsed_total = malformed_total = stored_total = mismatches = 0
     lookups: dict[str, int] = {}
@@ -106,7 +107,12 @@ def run(client, downloads, ecosystems, args, token) -> int:
             if err is None:
                 threats, malformed, perr = parse_latest(r.body, eco)
                 err = perr
-            if err:
+            if err and evals.is_not_entitled(r.status, err):
+                # The plan, not the token: reported by check_entitlement and kept out of the
+                # auth and answered checks, which exist for a token or a source that broke.
+                not_entitled.append(eco)
+                statuses.pop(eco, None)
+            elif err:
                 errors[eco] = err
             counts[eco] = len(threats)
             parsed_total += len(threats)
@@ -153,6 +159,7 @@ def run(client, downloads, ecosystems, args, token) -> int:
         # ---- 3. gate ---------------------------------------------------------
         results += [
             evals.check_authenticated(statuses),
+            evals.check_entitlement(not_entitled),
             evals.check_polls_answered(statuses, errors),
             evals.check_not_silently_empty(counts),
             evals.check_malformed(parsed_total, malformed_total),

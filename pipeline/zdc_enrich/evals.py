@@ -847,6 +847,22 @@ def check_kev_classification_complete(conn) -> EvalResult:
         cur.execute("""select count(*) from derived.cve_classification
                         where evidence_tier in ('inferred', 'assumed') and confidence = 'high'""")
         mislabelled = cur.fetchone()[0]
+        unplaced_ids: list[str] = []
+        if unplaced:
+            # Name them (2026-12-08): the count alone sent a run to an investigation every time.
+            # KEV identifiers are public; the same window as the cohort table, read from it.
+            cur.execute("""select k.vuln_id
+                             from derived.kev_consolidated k,
+                                  (select min(cohort_year) as y0, max(censored_at) as c
+                                     from derived.kev_technology_cohorts) t,
+                                  derived.cohort_window(t.c) w
+                            where not k.all_withdrawn
+                              and k.first_kev_date >= make_date(t.y0, 1, 1)
+                              and k.first_kev_date <  w.window_end_date
+                              and not exists (select 1 from derived.cve_classification c
+                                               where c.cve_id = k.vuln_id)
+                            order by k.vuln_id limit 10""")
+            unplaced_ids = [r[0] for r in cur.fetchall()]
 
     total = placed + unplaced
     if total == 0:
@@ -855,7 +871,10 @@ def check_kev_classification_complete(conn) -> EvalResult:
     ok = unplaced == 0 and mislabelled == 0
     if unplaced:
         msg = (f"{unplaced:,} of {total:,} catalogued vulnerabilities are UNPLACED, but the "
-               "site publishes complete coverage")
+               "site publishes complete coverage"
+               + (f": {', '.join(unplaced_ids)}" if unplaced_ids else "")
+               + (" (a non-CVE id needs a row in core.cve_category_curated; a withdrawn one, "
+                  "a withdrawal)" if any(not i.startswith("CVE-") for i in unplaced_ids) else ""))
     elif mislabelled:
         msg = f"{mislabelled:,} inferred or assumed rows are recorded at HIGH confidence"
     else:
@@ -863,6 +882,7 @@ def check_kev_classification_complete(conn) -> EvalResult:
                f"{measured:,} ({measured / total * 100:.1f}%) rest on a named source")
     return EvalResult("kev_classification_complete", ERROR, ok, msg,
                       {"placed": placed, "measured": measured, "unplaced": unplaced,
+                       "unplaced_ids": unplaced_ids,
                        "inferred_pct": round((placed - measured) / total * 100, 1)})
 
 
