@@ -8,6 +8,28 @@ from __future__ import annotations
 from zdc_crowdsec.evals import ERROR, INFO, WARN, EvalResult
 
 
+#: Phrases OSM puts in a 403 that refuses a FEED for the plan, not the token (2026-12-01:
+#: "The domain threat feed requires a paid OSM license. Upgrade to access network indicators.").
+PAYWALL_MARKERS = ("requires a paid", "paid osm license", "upgrade to access")
+
+
+def is_not_entitled(status: int, error: str | None) -> bool:
+    """A 403 that names the plan is a feed we are not entitled to, not a bad token. Only a 403
+    carrying one of the markers counts: a bare or unfamiliar 403 is still treated as auth."""
+    text = (error or "").lower()
+    return status == 403 and any(m in text for m in PAYWALL_MARKERS)
+
+
+def check_entitlement(not_entitled: list[str]) -> EvalResult:
+    """Visible, never blocking: the token works and the plan does not cover these feeds. Their
+    stored records stay; nothing new arrives until the plan changes or the feed is dropped."""
+    return EvalResult(
+        "entitlement", WARN, not not_entitled,
+        "every polled ecosystem is covered by the plan" if not not_entitled
+        else f"not covered by the free plan, skipped: {', '.join(sorted(not_entitled))}",
+        {"not_entitled": sorted(not_entitled)})
+
+
 def check_authenticated(statuses: dict[str, int]) -> EvalResult:
     """A revoked or mistyped token answers 401 on every ecosystem. Said once, plainly."""
     bad = sorted(e for e, s in statuses.items() if s in (401, 403))

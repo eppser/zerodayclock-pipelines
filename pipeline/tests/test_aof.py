@@ -405,6 +405,29 @@ def test_past_its_time_budget_the_client_answers_without_sending():
     assert calls == [] and r.status == 0 and "time budget" in r.error
 
 
+def test_the_time_budget_starts_at_the_first_request_not_at_construction():
+    """Shodan's client is built at start-up and used last. 2026-12-03..08: offensive.agency and
+    the registries took 6.5-8.5 min and Shodan's 420 s had already run out before it began."""
+    now = [0.0]
+    calls = []
+
+    class Resp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b"{}"
+
+    http = client.Http(0, opener=lambda req, timeout: calls.append(1) or Resp(), sleep=lambda s: None,
+                       deadline_seconds=10, clock=lambda: now[0])
+    now[0] = 500.0                                   # other sources ran for 500 s first
+    assert http.get("https://api.test/a").status == 200
+    now[0] = 509.0
+    assert http.get("https://api.test/b").status == 200
+    now[0] = 511.0                                   # 11 s after its own first request
+    r = http.get("https://api.test/c")
+    assert r.status == 0 and "time budget" in r.error and len(calls) == 2
+
+
 def test_a_withheld_profile_is_reported_without_failing_and_a_withheld_structural_answer_warns():
     f = healthy()
     f.oa_withheld_unexpected.append("agent:pentestswarm")

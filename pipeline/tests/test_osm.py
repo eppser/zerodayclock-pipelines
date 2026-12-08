@@ -274,6 +274,18 @@ def test_bulk_refuses_scoped_names():
 
 # ---- every gate can fail -------------------------------------------------------
 
+def test_only_a_403_naming_the_plan_is_not_entitled():
+    paywall = 'HTTP 403: {"error":"The domain threat feed requires a paid OSM license."}'
+    assert evals.is_not_entitled(403, paywall)
+    assert not evals.is_not_entitled(401, paywall)                 # 401 is always the token
+    assert not evals.is_not_entitled(403, 'HTTP 403: {"error":"Forbidden"}')
+    assert not evals.is_not_entitled(403, None)
+    assert not evals.is_not_entitled(200, paywall)
+    w = evals.check_entitlement(["domains"])
+    assert not w.passed and not w.blocking                          # visible, never blocking
+    assert evals.check_entitlement([]).passed
+
+
 def test_every_eval_can_fail():
     assert evals.check_authenticated({"npm": 401, "pypi": 200}).blocking
     assert evals.check_polls_answered({"a": 200, "b": 0}, {"b": "x"}).blocking

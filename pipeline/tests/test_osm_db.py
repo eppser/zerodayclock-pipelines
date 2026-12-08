@@ -204,6 +204,41 @@ def test_revoked_token_blocks_writes_nothing_and_leaks_nothing(conn, tmp_path):
     assert TOKEN not in stored and TOKEN not in open(next(tmp_path.iterdir())).read()
 
 
+PAYWALL = ('HTTP 403: {"error":"The domain threat feed requires a paid OSM license. Upgrade to '
+           'access network indicators.","upgrade_url":"https://opensourcemalware.com/pro-features"}')
+
+
+def test_a_feed_the_plan_does_not_cover_is_not_a_bad_token(conn, tmp_path):
+    """2026-12-01: OSM put the domain feed behind a paid licence. The token still works for
+    every package feed; 12 straight runs failed `authenticated` on it."""
+    data = {"npm": [rec(1)], "pypi": [rec(2, "pypi")], "domains": fail(403, PAYWALL)}
+    code, r = go(FakeOsm(data), ecos=("npm", "pypi", "domains"), tmp_path=tmp_path)
+    checks = {x["name"]: x for x in r["checks"]}
+    assert code == 0
+    assert checks["authenticated"]["passed"] is True
+    assert checks["polls_answered"]["passed"] is True
+    assert checks["entitlement"]["passed"] is False and checks["entitlement"]["severity"] == "warn"
+    assert checks["entitlement"]["not_entitled"] == ["domains"]
+    assert q(conn, "select count(*) from osm_core.threats")[0][0] == 2
+    assert q(conn, "select http_status, ok from osm_raw.polls where ecosystem='domains'")[0] == (403, False)
+
+
+def test_a_bare_403_is_still_a_token_failure(conn, tmp_path):
+    """Only a 403 that names the plan is excused; anything else stays an auth failure."""
+    data = {"npm": [rec(1)], "domains": fail(403, 'HTTP 403: {"error":"Forbidden"}')}
+    code, r = go(FakeOsm(data), ecos=("npm", "domains"), tmp_path=tmp_path)
+    assert code == 1
+    assert {x["name"]: x["passed"] for x in r["checks"]}["authenticated"] is False
+
+
+def test_every_feed_paywalled_still_fails(conn, tmp_path):
+    """A plan that covers nothing is an outage, not a pass."""
+    code, r = go(FakeOsm({"npm": fail(403, PAYWALL), "pypi": fail(403, PAYWALL)}),
+                 ecos=("npm", "pypi"), tmp_path=tmp_path)
+    assert code == 1
+    assert {x["name"]: x["passed"] for x in r["checks"]}["polls_answered"] is False
+
+
 def test_one_ecosystem_failing_does_not_discard_the_rest(conn, tmp_path):
     data = {"npm": [rec(1)], "pypi": [rec(2, "pypi")], "go": [rec(3, "go")],
             "nuget": fail(503, "HTTP 503")}

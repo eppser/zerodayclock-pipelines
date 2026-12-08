@@ -231,6 +231,22 @@ class TestCircl:
         assert attributed_to_circl, "the zero-evidence fixture line must survive"
         assert attributed_to_circl[0].signal == "unspecified"
 
+    def test_only_an_explicit_false_is_a_retraction(self, circl_body):
+        """Review of #214: `bool(status.get("exploited", True))` turned a null into False, and a
+        False is now withdrawn on every run. Only an explicit false may read as not exploited."""
+        first = json.loads(circl_body.decode().splitlines()[0])
+        for value, expected in ((None, True), (True, True), (False, False), ("missing", True)):
+            entry = json.loads(json.dumps(first))
+            status = entry.setdefault("status", {})
+            if value == "missing":
+                status.pop("exploited", None)
+            else:
+                status["exploited"] = value
+            result = self.collect(json.dumps(entry).encode() + b"\n")
+            assert result.error is None
+            assert result.observations, "fixture line produced no observation"
+            assert {o.exploited for o in result.observations} == {expected}, value
+
     def test_source_entry_ids_are_unique_and_stable(self, circl_body):
         result = self.collect(circl_body)
         ids = [o.identity for o in result.observations]

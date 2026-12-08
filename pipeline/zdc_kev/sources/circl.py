@@ -199,7 +199,7 @@ def _explode(entry: dict) -> list[KevObservation]:
                 vuln_id_type=vuln_id_type,
                 cve_id=cve_id,
                 aliases=aliases,
-                exploited=bool(status.get("exploited", True)),
+                exploited=status.get("exploited") is not False,  # only an explicit false is a retraction; a null is not
                 signal=SIGNAL_MAP.get(evidence.get("signal"), "unspecified"),
                 status_reason=status_reason,
                 confidence=confidence,

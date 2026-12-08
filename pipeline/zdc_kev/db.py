@@ -301,6 +301,38 @@ def apply_assertion_withdrawals(conn) -> int:
         return cur.rowcount
 
 
+def apply_source_declared_withdrawals(conn) -> int:
+    """Withdraw every assertion whose own source now says the vulnerability is NOT exploited.
+
+    CIRCL keeps an entry in its dump after the origin drops it and says so in the entry itself:
+    ``status.exploited = false`` with ``status_reason = 'withdrawn'`` (first seen 2026-11-21, on
+    GHSA-G35W-6R6V-H4R7). The upsert stores ``exploited = false`` but resets ``withdrawn_at`` to
+    null, and consolidation reads only ``withdrawn_at``, so a catalogue's own retraction was
+    counted as a listing: it blocked every enrich run from 2026-11-30 and kept a withdrawn
+    CVE (CVE-2026-85542) in the KEV totals. A KEV catalogue row asserting "not exploited" is
+    not a listing. Only that source's assertion is withdrawn; every other source's stands.
+    Runs on every KEV run after the upsert, which would otherwise undo it.
+
+    Scoped to what has been observed: CIRCL, with ``status.status_reason = 'withdrawn'`` in its payload.
+    The withdrawal is dated by CIRCL's own ``status_updated_at``, so it is not re-dated every run.
+    No other adapter stores ``exploited = false`` today, and a future one might use it to mean
+    something else (review of #214); widening this is a decision, not a default.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            """update core.kev_entries
+                  set withdrawn_at = coalesce(
+                        (raw -> 'status' ->> 'status_updated_at')::timestamptz, now())
+                where exploited is false
+                  and source_id = 'circl'
+                  -- the adapter keeps only confirmed/suspected in status_reason; the
+                  -- retraction itself is in the stored payload
+                  and raw -> 'status' ->> 'status_reason' = 'withdrawn'
+                  and withdrawn_at is null"""
+        )
+        return cur.rowcount
+
+
 def reconcile_withdrawals(conn, source_id: str, seen: Iterable[tuple[str, str]]) -> int:
     """Mark entries absent from a COMPLETE snapshot as withdrawn.
 
