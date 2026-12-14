@@ -1,6 +1,9 @@
-"""Persistence for the agentic-C2 pipeline. Writes aof_raw, aof_core and aof_derived only.
+"""Persistence for the agentic-C2 pipeline. Writes aof_raw, aof_core, aof_derived and aof_private.
 
-Two rules live here because this is the only place a response body can reach the database:
+Three rules live here because this is the only place anything reaches the database:
+
+  ADDRESSES GO TO ONE TABLE ONLY: aof_private.hosts (owner decision 2026-12-14, migration 0210),
+  through `upsert_hosts`. Rows unseen for HOST_RETENTION_DAYS are deleted by `prune_hosts`.
 
   A BODY THAT CARRIES AN ADDRESS IS NEVER STORED. `store_fetch` checks the plaintext itself, so
   a caller cannot forget to. The fetch row still records the hash, size and record count.
@@ -19,9 +22,14 @@ from datetime import date, timedelta
 from .client import Response
 from .models import Agent, Fingerprint
 
-METHOD_VERSION = "v1"
+METHOD_VERSION = "v2"
 NETWORK_DAY_RETENTION_DAYS = 90
-OA, SHODAN, RIR = "offensive_agency", "shodan", "rir"
+HOST_RETENTION_DAYS = 90
+OA, SHODAN, RIR, COMBINED = "offensive_agency", "shodan", "rir", "combined"
+#: Every source that lists addresses. The combined count is the union of ALL of them, stored only
+#: when every one stored in the run. Adding a source: register it (manifest + this tuple), have
+#: its collector set facts.host_sets[source] after its checks pass and upsert its hosts.
+ADDRESS_SOURCES = (OA, SHODAN)
 
 #: Four numbers under 256 joined by dots. Not the tail of a longer dotted number on the left
 #: (1.2.3.4.5 is a version; static.1.2.3.4.example is a hostname with an address in it). On the right a dot is allowed when no digit follows it, so the
@@ -266,6 +274,50 @@ def upsert_timeline(conn, run_id, rows: list[tuple[date, str, int]], censored_at
     return changed
 
 
+def upsert_hosts(conn, run_id, source_id: str, day: date,
+                 rows: list[tuple[str, str, int | None, int, str | None]]) -> int:
+    """One row per (source, framework, address): (framework, address, services or None, asn,
+    decoy reason or None). A row already held is moved to `day`; `days_seen` counts the distinct
+    days it was seen on. Re-running a day revises it without counting the day twice. Returns the
+    rows this run wrote for the source, which `persisted` compares with `rows`."""
+    if not rows:
+        return 0
+    with conn.cursor() as cur:
+        cur.executemany(
+            """insert into aof_private.hosts as h
+                   (source_id, framework, ip, first_seen, last_seen, days_seen, services, asn, decoy, run_id)
+               values (%s, %s, %s::inet, %s, %s, 1, %s, %s, %s, %s)
+               on conflict (source_id, framework, ip) do update set
+                   first_seen = least(h.first_seen, excluded.first_seen),
+                   days_seen = h.days_seen + case when excluded.last_seen > h.last_seen then 1 else 0 end,
+                   last_seen = greatest(h.last_seen, excluded.last_seen),
+                   -- an older day re-read (a stale source) never overwrites what a newer day said
+                   services = case when excluded.last_seen >= h.last_seen then excluded.services else h.services end,
+                   asn = case when excluded.last_seen >= h.last_seen then excluded.asn else h.asn end,
+                   decoy = case when excluded.last_seen >= h.last_seen then excluded.decoy else h.decoy end,
+                   run_id = excluded.run_id""",
+            [(source_id, fw, ip, day, day, services, asn, decoy, run_id)
+             for fw, ip, services, asn, decoy in rows])
+        cur.execute("select count(*) from aof_private.hosts where source_id = %s and run_id = %s", (source_id, run_id))
+        return cur.fetchone()[0]
+
+
+def prune_hosts(conn, newest: date) -> int:
+    """Addresses not seen for HOST_RETENTION_DAYS are deleted: a 90-day working set, not an archive."""
+    with conn.cursor() as cur:
+        cur.execute("delete from aof_private.hosts where last_seen < %s",
+                    (newest - timedelta(days=HOST_RETENTION_DAYS),))
+        return cur.rowcount
+
+
+def host_totals(conn) -> dict:
+    """Counts only, for the public report: never an address."""
+    with conn.cursor() as cur:
+        cur.execute("""select source_id, count(*), count(distinct ip), count(*) filter (where decoy is not null)
+                         from aof_private.hosts group by 1 order by 1""")
+        return {r[0]: {"rows": r[1], "addresses": r[2], "decoy_rows": r[3]} for r in cur.fetchall()}
+
+
 def prune_network_days(conn, newest: date) -> int:
     """Per-network rows are kept NETWORK_DAY_RETENTION_DAYS; the framework totals are kept for good."""
     with conn.cursor() as cur:
@@ -278,7 +330,7 @@ def stored_bytes(conn) -> int:
     with conn.cursor() as cur:
         cur.execute("""select coalesce(sum(pg_total_relation_size(c.oid)), 0)::bigint
                          from pg_class c join pg_namespace n on n.oid = c.relnamespace
-                        where n.nspname in ('aof_raw', 'aof_core', 'aof_derived') and c.relkind = 'r'""")
+                        where n.nspname in ('aof_raw', 'aof_core', 'aof_derived', 'aof_private') and c.relkind = 'r'""")
         return cur.fetchone()[0]
 
 

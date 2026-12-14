@@ -1,7 +1,8 @@
 """Unit tests for the agentic-C2 pipeline: the Shodan rule config, the query builder, the
 parsers and the HTTP client's handling of the key. No network, no database.
 
-The only address in fixtures is the placeholder 1.2.3.4 (public-pipelines/check_tree.py allows it).
+Addresses in fixtures are the placeholder 1.2.3.4 (public-pipelines/check_tree.py allows it) or
+built by `ip(n)` inside the documentation range, never written as a literal.
 """
 
 from __future__ import annotations
@@ -15,6 +16,11 @@ import pytest
 
 from zdc_aof import client, evals, models
 from zdc_aof.models import ConfigError, parse_config
+
+
+def ip(n: int) -> str:
+    """A documentation-range address (RFC 5737), assembled so no literal sits in the file."""
+    return ".".join(("198", "51", "100", str(n)))
 
 MINIMAL = b"""
 window_days = 7
@@ -70,6 +76,7 @@ def test_minimal_config_parses():
     (b"'product:ARTEX', anchor", b"'product:ARTEX after:01/01/2026', anchor", "after:"),
     (b"exclude = 'http.title:\"X\"'", b"exclude = '-tag:honeypot'", "one filter"),
     (b"exclude = 'http.title:\"X\"'", b"exclude = false", "last"),
+    (b"min_interval_seconds = 1.1", b"min_interval_seconds = 1.1\nmax_services_per_ip = 1", "max_services_per_ip"),
 ])
 def test_config_refuses(old, new, why):
     with pytest.raises(ConfigError, match=why):
@@ -127,6 +134,101 @@ def test_count_refuses_anything_that_is_not_a_count(body, error):
     assert c.total is None and c.error
 
 
+def test_the_ip_facet_names_each_address_once_in_canonical_form():
+    body = json.dumps({"total": 6, "facets": {"ip": [
+        {"value": ip(7), "count": 4}, {"value": " " + ip(8) + " ", "count": 1},
+        {"value": "2001:DB8::1", "count": 1}, {"value": "not-an-address", "count": 3}]}}).encode()
+    c = models.parse_count(body, None)
+    assert c.ips == {ip(7): 4, ip(8): 1, "2001:db8::1": 1} and c.ip_buckets == 4 and c.ips_complete
+
+
+def test_an_ip_facet_short_of_the_total_is_not_complete():
+    body = json.dumps({"total": 9, "facets": {"ip": [{"value": ip(7), "count": 4}]}}).encode()
+    assert not models.parse_count(body, None).ips_complete
+
+
+def test_a_split_is_a_partition_and_refuses_a_value_it_cannot_write():
+    q = "product:ARTEX after:08/12/2026"
+    assert models.split_queries(q, "port", [8787, 443]) == [
+        q + " port:8787", q + " port:443", q + " -port:8787 -port:443"]
+    assert models.split_queries(q, "country", ["CN"]) == [q + ' country:"CN"', q + ' -country:"CN"']
+    assert models.split_queries(q, "org", ['a "quoted" org']) is None
+    assert models.split_queries(q, "port", []) is None
+
+
+# ---- decoys and the three counts -----------------------------------------------------------
+
+def _fw(slug, services, honeypot=(), complete=True):
+    return models.ShodanFramework(slug, models.Counter(services), set(honeypot), complete)
+
+
+def test_a_honeypot_tag_anywhere_on_an_address_makes_the_whole_address_a_decoy():
+    fws = [_fw("artex", {ip(1): 1365, ip(2): 1}, honeypot={ip(1)}), _fw("pentagi", {ip(3): 2})]
+    assert models.find_decoys(fws, 20) == {ip(1): "shodan_honeypot_tag"}
+
+
+def test_too_many_services_across_frameworks_makes_a_decoy_and_the_ceiling_itself_does_not():
+    fws = [_fw("artex", {ip(1): 15, ip(2): 20}), _fw("pentagi", {ip(1): 6})]
+    assert models.find_decoys(fws, 20) == {ip(1): "too_many_services"}
+
+
+def test_shodan_counts_services_and_addresses_without_decoys_and_skip_incomplete_frameworks():
+    fws = [_fw("artex", {ip(1): 1365, ip(2): 2, ip(3): 1}), _fw("pentagi", {ip(2): 1}),
+           _fw("cairn", {ip(9): 1}, complete=False)]
+    decoys = {ip(1): "shodan_honeypot_tag"}
+    values, networks = models.shodan_counts(fws, decoys, {ip(2): 64500})
+    assert values == {("artex", "services_7d"): 3, ("artex", "addresses_7d"): 2,
+                      ("pentagi", "services_7d"): 1, ("pentagi", "addresses_7d"): 1,
+                      # one address runs two frameworks: counted once for every framework together
+                      ("*", "addresses_7d"): 2}
+    assert networks == {("artex", 64500, ""): 2, ("artex", 0, ""): 1, ("pentagi", 64500, ""): 1}
+
+
+def test_combined_is_the_union_per_framework_and_each_address_once_overall():
+    agg = models.aggregate_hosts(models.HostAggregate(), [
+        {"ip": ip(2), "agents": [{"slug": "artex"}]}, {"ip": ip(4), "agents": [{"slug": "artex"}, {"slug": "pentagi"}]},
+        {"ip": ip(1), "agents": [{"slug": "artex"}]}])
+    fws = [_fw("artex", {ip(1): 9, ip(2): 1, ip(3): 1}), _fw("pentagi", {ip(5): 1}), _fw("cairn", {ip(6): 1}, complete=False)]
+    sets = {"offensive_agency": models.oa_host_set(agg), "shodan": models.shodan_host_set(fws)}
+    out = models.combined_counts(sets, {ip(1): "too_many_services"})
+    assert out == {("artex", "addresses_7d"): 3,       # ip 2 and 4 from the source, 3 from Shodan; 1 is a decoy
+                   ("pentagi", "addresses_7d"): 2,     # 4 from the source, 5 from Shodan
+                   ("*", "addresses_7d"): 4}           # 2, 3, 4, 5: each once; cairn's partial answer is left out
+    # A third source: its new address counts, its repeats of the others' do not, its decoy listing neither.
+    sets["future"] = {ip(4): {"artex"}, ip(7): {"artex", "cairn"}, ip(1): {"artex"}}
+    out = models.combined_counts(sets, {ip(1): "too_many_services"})
+    assert out == {("artex", "addresses_7d"): 4, ("pentagi", "addresses_7d"): 2, ("cairn", "addresses_7d"): 1,
+                   ("*", "addresses_7d"): 5}
+
+
+def test_offensive_agency_counts_leave_decoys_out():
+    agg = models.aggregate_hosts(models.HostAggregate(), [
+        {"ip": ip(1), "agents": [{"slug": "artex"}], "network": {"asn": "AS64500", "country": "AU"}},
+        {"ip": ip(2), "agents": [{"slug": "artex"}], "network": {"asn": "AS64501", "country": "US"}}])
+    active, total, by_network = models.oa_counts(agg, {ip(1): "shodan_honeypot_tag"})
+    assert (dict(active), total) == ({"artex": 1}, 1)
+    assert dict(by_network) == {("*", 64501, "US"): 1, ("artex", 64501, "US"): 1}
+    assert agg.active == {"artex": 2}                  # the source's own count is kept for the agreement check
+
+
+# ---- RouteViews prefix-to-AS ---------------------------------------------------------------
+
+def test_the_most_specific_announced_prefix_names_the_network():
+    import gzip
+    dot = ".".join
+    table = "\n".join([dot(("198", "51", "0", "0")) + "\t16\t64496", dot(("198", "51", "100", "0")) + "\t24\t64500_64501",
+                       dot(("203", "0", "113", "0")) + "\t24\t64502", "garbage line",
+                       dot(("198", "51", "100", "128")) + "\t25\tbad"]).encode()
+    asns = models.origin_asns(gzip.compress(table), [ip(7), ".".join(("198", "51", "7", "1")), "2001:db8::1"])
+    assert asns == {ip(7): 64500, ".".join(("198", "51", "7", "1")): 64496}
+
+
+def test_the_newest_file_in_the_creation_log_is_used_and_nothing_else():
+    log = "# comment\n1 1 2026/12/routeviews-rv2-20261211-1200.pfx2as.gz\n2 2 2026/12/routeviews-rv2-20261212-1200.pfx2as.gz\n"
+    assert models.latest_pfx2as(log) == models.PFX2AS_BASE + "2026/12/routeviews-rv2-20261212-1200.pfx2as.gz"
+    assert models.latest_pfx2as("1 1 ../../etc/passwd") is None and models.latest_pfx2as("") is None
+
+
 def test_a_full_asn_facet_is_flagged_as_truncated():
     body = json.dumps({"total": 5000, "facets": {"asn": [{"value": f"as{i}", "count": 1}
                                                          for i in range(1, models.ASN_FACET_CAP + 1)]}}).encode()
@@ -136,17 +238,17 @@ def test_a_full_asn_facet_is_flagged_as_truncated():
 # ---- offensive.agency responses ----------------------------------------------------------
 
 HOSTS = [
-    {"ip": "1.2.3.4", "agents": [{"slug": "artex", "level": "confirmed", "ports": [8787]}],
+    {"ip": ip(1), "agents": [{"slug": "artex", "level": "confirmed", "ports": [8787]}],
      "network": {"asn": "AS54600", "country": "US", "org": "PEG TECH INC"}},
-    {"ip": "1.2.3.4", "agents": [{"slug": "artex", "level": "probable"}, {"slug": "pentagi", "level": "confirmed"}],
+    {"ip": ip(2), "agents": [{"slug": "artex", "level": "probable"}, {"slug": "pentagi", "level": "confirmed"}],
      "network": {"asn": "AS54600", "country": "US", "org": "PEG TECH INC"}},
-    {"ip": "1.2.3.4", "agents": [{"slug": "artex", "level": "confirmed"}], "network": {"asn": None, "country": "??"}},
+    {"ip": ip(3), "agents": [{"slug": "artex", "level": "confirmed"}], "network": {"asn": None, "country": "??"}},
     {"agents": [{"slug": "artex"}]},                                  # no address: malformed
     {"ip": "1.2.3.4", "agents": "nope"},                          # malformed
 ]
 
 
-def test_hosts_are_counted_per_framework_and_network_and_no_address_survives():
+def test_hosts_are_counted_per_framework_and_network():
     agg = models.aggregate_hosts(models.HostAggregate(), HOSTS)
     assert (agg.records, agg.malformed) == (3, 2)
     assert agg.by_network == {("artex", 54600, "US"): 2, ("pentagi", 54600, "US"): 1, ("artex", 0, ""): 1,
@@ -155,8 +257,16 @@ def test_hosts_are_counted_per_framework_and_network_and_no_address_survives():
     assert agg.active == {"artex": 3, "pentagi": 1}
     assert agg.confirmed == {"artex": 2, "pentagi": 1}
     assert agg.orgs == {54600: "PEG TECH INC"}
-    # the aggregate is the only thing that leaves the parser: it must not carry an address
-    assert "1.2.3" not in repr(agg)
+    assert set(agg.hosts) == {ip(1), ip(2), ip(3)} and agg.hosts[ip(2)].frameworks == {"artex", "pentagi"}
+
+
+def test_an_address_listed_twice_is_one_address_and_its_frameworks_merge():
+    agg = models.aggregate_hosts(models.HostAggregate(), [
+        {"ip": ip(1), "agents": [{"slug": "artex"}], "network": {"asn": "AS64500", "country": "US"}},
+        {"ip": ip(1), "agents": [{"slug": "artex"}, {"slug": "pentagi"}], "network": {"asn": "AS64500", "country": "US"}}])
+    assert (agg.records, agg.duplicates, len(agg.hosts)) == (2, 1, 1)
+    assert agg.active == {"artex": 1, "pentagi": 1}
+    assert agg.by_network == {("*", 64500, "US"): 1, ("artex", 64500, "US"): 1, ("pentagi", 64500, "US"): 1}
 
 
 def test_hosts_fold_across_pages():
@@ -281,7 +391,7 @@ def healthy() -> evals.Facts:
         oa_hosts_stated=100, oa_hosts_counted=100, oa_listed_active={"artex": 80, "pentagi": 25},
         oa_counted_active={"artex": 80, "pentagi": 25}, oa_tracked=["artex", "pentagi"],
         oa_rules={"artex": 23, "pentagi": 5}, oa_timeline_days=[date(2026, 11, 24), date(2026, 11, 25)],
-        sh_info_status=200, sh_plan="oss", sh_rules=40, sh_totals={"artex": 2859, "pentagi": 491},
+        sh_info_status=200, sh_plan="dev", sh_rules=40, sh_totals={"artex": 2859, "pentagi": 491},
         sh_anchor_totals={"artex#1": 1874}, computed_rows=500, stored_rows=500, schema_bytes=5_000_000,
         report_text='{"ok": true}', secrets=(KEY,))
 
@@ -319,7 +429,9 @@ MOVED = models.Status(date(2026, 11, 25), None, "2026-11-26T17:40:00+00:00", 1, 
     ("shodan_rules_answered", True, lambda f: f.sh_rule_errors.update({f"artex#{i}": "HTTP 503" for i in range(5)})),
     ("shodan_not_silently_empty", True, lambda f: setattr(f, "sh_totals", {"artex": 0, "pentagi": 0})),
     ("shodan_anchor_rules", False, lambda f: f.sh_anchor_totals.update({"artex#1": 0})),
-    ("shodan_network_breakdown_complete", False, lambda f: f.sh_facet_short.append("artex#1")),
+    ("shodan_reachable", True, lambda f: setattr(f, "sh_plan", "oss")),       # no ip facet on the free plan
+    ("shodan_networks_placed", False, lambda f: setattr(f, "routing_error", "HTTP 503")),
+    ("shodan_networks_placed", False, lambda f: [setattr(f, "sh_placed_of", 100), setattr(f, "sh_unplaced", 6)]),
     ("persisted", True, lambda f: setattr(f, "stored_rows", 0)),
     ("bodies_kept", False, lambda f: f.oa_withheld_unexpected.append("clusters")),
     ("storage_within_budget", False, lambda f: setattr(f, "schema_bytes", evals.STORAGE_BUDGET_BYTES + 1)),

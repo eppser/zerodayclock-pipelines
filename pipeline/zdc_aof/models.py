@@ -1,13 +1,20 @@
 """Pure logic for the agentic-C2 pipeline: the Shodan rule config, and the parsers that turn
 the two sources' responses into counts. No I/O beyond reading the config file, no database.
 
-NO ADDRESS LEAVES THIS MODULE. offensive.agency's host records carry an IP each;
-`aggregate_hosts` counts them per framework and network and returns counts only.
+ADDRESSES (owner decision 2026-12-14, migration 0210). Both sources now name the address behind
+every console: offensive.agency lists one per record, and Shodan's `ip` facet names the address of
+every service a rule matches. Counting is per address: an address counts once for a framework and
+may count for several. A decoy (Shodan's honeypot tag on any matched service, or more matched
+services than `max_services_per_ip`) is left out of every count. Addresses leave this module only
+towards the private table (db.upsert_hosts); nothing here formats one for a log or the report.
 """
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import io
+import ipaddress
 import json
 import re
 import tomllib
@@ -23,6 +30,16 @@ ASN_FACET_CAP = 1000
 #: Per-network breakdown only. Shodan's network and country facets are separate marginals and
 #: cannot be crossed, and nothing here needs the country one.
 FACETS = f"asn:{ASN_FACET_CAP}"
+#: The ip facet names the address behind every matched service (Membership plan and above; the
+#: oss plan answers 403). Capped at 1,000 values per request (measured 2026-12-14: "Facet size too
+#: big for current subscription (limit: 1000)"), so a rule with more addresses is split.
+IP_FACET_CAP = 1000
+IP_FACETS = f"ip:{IP_FACET_CAP}"
+#: How a rule too large for one ip facet is split, in order. Each split is a partition: one query
+#: per listed value plus one for everything else, so the parts add up to the whole.
+SPLIT_FIELDS = ("port", "country", "asn", "org")
+SPLIT_FACET_SIZE = 50
+HONEYPOT = "tag:honeypot"
 
 
 class ConfigError(ValueError):
@@ -50,6 +67,7 @@ class Config:
     min_interval_seconds: float
     frameworks: tuple[Framework, ...]
     sha256: str
+    max_services_per_ip: int = 20
 
     @property
     def rule_count(self) -> int:
@@ -72,6 +90,9 @@ def parse_config(raw: bytes) -> Config:
         raise ConfigError("window_days must be an integer between 1 and 30")
     if not isinstance(interval, (int, float)) or interval < 1.0:
         raise ConfigError("min_interval_seconds must be at least 1.0 (Shodan allows 1 request/second)")
+    ceiling = doc.get("max_services_per_ip", 20)
+    if not isinstance(ceiling, int) or isinstance(ceiling, bool) or ceiling < 2:
+        raise ConfigError("max_services_per_ip must be an integer of at least 2")
     frameworks, seen, anchors = [], set(), 0
     for fw in doc.get("framework", []):
         slug, name = fw.get("slug"), fw.get("name")
@@ -115,7 +136,7 @@ def parse_config(raw: bytes) -> Config:
         raise ConfigError("the config defines no framework")
     if anchors < 1:
         raise ConfigError("mark at least one rule anchor = true")
-    return Config(window, float(interval), tuple(frameworks), hashlib.sha256(raw).hexdigest())
+    return Config(window, float(interval), tuple(frameworks), hashlib.sha256(raw).hexdigest(), ceiling)
 
 
 def _outside_quotes(term: str) -> str:
@@ -149,6 +170,16 @@ class Count:
     asn: dict[int, int] = field(default_factory=dict)
     asn_truncated: bool = False
     error: str | None = None
+    #: address -> services matched on it (ip facet). Canonical text form, never logged.
+    ips: dict[str, int] = field(default_factory=dict)
+    ip_buckets: int = 0                       # values the facet returned, readable or not
+    #: Any other facet asked for: name -> [(value, count)], in Shodan's order. Used to split.
+    values: dict[str, list[tuple[object, int]]] = field(default_factory=dict)
+
+    @property
+    def ips_complete(self) -> bool:
+        """Every service of the total is accounted to an address."""
+        return self.total is not None and sum(self.ips.values()) >= self.total
 
 
 def parse_count(body: bytes | None, error: str | None) -> Count:
@@ -173,7 +204,188 @@ def parse_count(body: bytes | None, error: str | None) -> Count:
         if m and isinstance(n, int) and n > 0:
             c.asn[int(m.group(1))] = c.asn.get(int(m.group(1)), 0) + n
     c.asn_truncated = len(facets.get("asn") or []) >= ASN_FACET_CAP
+    ips = facets.get("ip") or []
+    c.ip_buckets = len(ips)
+    for f in ips:
+        ip, n = canonical_ip(f.get("value") if isinstance(f, dict) else None), f.get("count") if isinstance(f, dict) else None
+        if ip and isinstance(n, int) and not isinstance(n, bool) and n > 0:
+            c.ips[ip] = c.ips.get(ip, 0) + n
+    for name, vals in facets.items():
+        if name in ("asn", "ip") or not isinstance(vals, list):
+            continue
+        c.values[name] = [(v.get("value"), v.get("count")) for v in vals
+                          if isinstance(v, dict) and isinstance(v.get("count"), int)]
     return c
+
+
+def canonical_ip(v) -> str | None:
+    """The address in its one canonical text form, or None if `v` is not a single address."""
+    try:
+        return str(ipaddress.ip_address(str(v).strip())) if v is not None else None
+    except ValueError:
+        return None
+
+
+def split_term(field_name: str, value) -> str | None:
+    """`field:value` as a Shodan filter, or None if the value cannot be written as one (it would
+    need a quote inside quotes). Numbers are bare; text is quoted."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return f"{field_name}:{value}"
+    text = str(value).strip()
+    if not text or '"' in text or "\\" in text:
+        return None
+    return f'{field_name}:"{text}"'
+
+
+def split_queries(query: str, field_name: str, values: list) -> list[str] | None:
+    """A partition of `query`: one query per value, then one for everything else. None when a
+    value cannot be written as a filter (the partition would not be exact)."""
+    terms = [split_term(field_name, v) for v in values]
+    if not terms or any(t is None for t in terms):
+        return None
+    return [f"{query} {t}" for t in terms] + [f"{query} " + " ".join(f"-{t}" for t in terms)]
+
+
+# ---- addresses: decoys and the three counts -----------------------------------------
+
+@dataclass(slots=True)
+class ShodanFramework:
+    """One framework's rules, resolved to addresses. `services` sums every rule (the rules are
+    mutually exclusive, so a service is never in two). `honeypot` = addresses on which a matched
+    service carries Shodan's honeypot tag."""
+    slug: str
+    services: Counter = field(default_factory=Counter)       # address -> services matched
+    honeypot: set = field(default_factory=set)
+    complete: bool = True                                    # every rule answered and resolved
+
+
+def find_decoys(frameworks: list[ShodanFramework], max_services_per_ip: int) -> dict[str, str]:
+    """address -> why it is a decoy. A honeypot tag on any matched service makes the whole address
+    one: the decoy measured on 2026-12-14 had the tag on 1,460 of its 1,646 services, so dropping
+    tagged services alone would have kept 186 of them. An address carrying more matched services
+    than the ceiling across all frameworks is one too: the most a real console was seen on is 4."""
+    out: dict[str, str] = {}
+    total: Counter = Counter()
+    for f in frameworks:
+        total.update(f.services)
+        for ip in f.honeypot:
+            out[ip] = "shodan_honeypot_tag"
+    for ip, n in total.items():
+        if n > max_services_per_ip:
+            out.setdefault(ip, "too_many_services")
+    return out
+
+
+def shodan_counts(frameworks: list[ShodanFramework], decoys: dict[str, str],
+                  asn_of: dict[str, int]) -> tuple[dict[tuple[str, str], int], dict[tuple[str, int, str], int]]:
+    """Framework totals and per-network services for the frameworks Shodan answered in full.
+    services_7d and addresses_7d per framework; '*' = distinct addresses over every framework.
+    Per network the value stays SERVICES (the unit the page labels), decoys removed."""
+    fw_values: dict[tuple[str, str], int] = {}
+    networks: Counter = Counter()
+    every: set = set()
+    for f in frameworks:
+        if not f.complete:
+            continue
+        kept = {ip: n for ip, n in f.services.items() if ip not in decoys}
+        fw_values[(f.slug, "services_7d")] = sum(kept.values())
+        fw_values[(f.slug, "addresses_7d")] = len(kept)
+        every |= kept.keys()
+        for ip, n in kept.items():
+            networks[(f.slug, asn_of.get(ip, 0), "")] += n
+    if any(f.complete for f in frameworks):
+        fw_values[("*", "addresses_7d")] = len(every)
+    return fw_values, dict(networks)
+
+
+#: What every source hands to the combined count: address -> the frameworks it runs there.
+HostSet = dict[str, set]
+
+
+def oa_host_set(agg: "HostAggregate") -> HostSet:
+    return {ip: set(h.frameworks) for ip, h in agg.hosts.items()}
+
+
+def shodan_host_set(frameworks: list[ShodanFramework]) -> HostSet:
+    """Only frameworks Shodan answered in full: a framework left out for the day contributes the
+    other sources' addresses alone rather than a part of its own."""
+    out: HostSet = {}
+    for f in frameworks:
+        if f.complete:
+            for ip in f.services:
+                out.setdefault(ip, set()).add(f.slug)
+    return out
+
+
+def combined_counts(host_sets: dict[str, HostSet], decoys: dict[str, str]) -> dict[tuple[str, str], int]:
+    """EVERY source de-duplicated by address: per framework, and '*' for every framework with each
+    address once. Any number of sources: a new one only has to produce a HostSet. An address any
+    source found to be a decoy is left out whichever source listed it."""
+    per: dict[str, set] = {}
+    for hosts in host_sets.values():
+        for ip, slugs in hosts.items():
+            if ip in decoys:
+                continue
+            for slug in slugs:
+                per.setdefault(slug, set()).add(ip)
+    out = {(slug, "addresses_7d"): len(ips) for slug, ips in per.items()}
+    out[("*", "addresses_7d")] = len(set().union(*per.values())) if per else 0
+    return out
+
+
+# ---- RouteViews prefix-to-AS: the network of a Shodan address ------------------------
+
+PFX2AS_LOG = "https://publicdata.caida.org/datasets/routing/routeviews-prefix2as/pfx2as-creation.log"
+PFX2AS_BASE = "https://publicdata.caida.org/datasets/routing/routeviews-prefix2as/"
+
+
+def latest_pfx2as(log_text: str) -> str | None:
+    """The newest file CAIDA's creation log names (its last non-comment line), as a URL."""
+    lines = [ln for ln in log_text.splitlines() if ln.strip() and not ln.startswith("#")]
+    if not lines:
+        return None
+    path = lines[-1].split()[-1]
+    return PFX2AS_BASE + path if re.fullmatch(r"[0-9]{4}/[0-9]{2}/[A-Za-z0-9._-]+\.pfx2as\.gz", path) else None
+
+
+def origin_asns(gz_bytes: bytes, ips) -> dict[str, int]:
+    """address -> origin AS of the most specific announced prefix covering it (IPv4 only; the
+    first origin of a multi-origin prefix, as CAIDA orders them). Only the prefixes covering the
+    given addresses are kept, so the whole table never sits in memory."""
+    want: dict[tuple[int, int], list[str]] = {}
+    for ip in ips:
+        try:
+            a = ipaddress.IPv4Address(ip)
+        except ValueError:
+            continue
+        n = int(a)
+        for ln in range(8, 33):
+            want.setdefault((n >> (32 - ln), ln), []).append(ip)
+    best: dict[str, tuple[int, int]] = {}
+    with gzip.open(io.BytesIO(gz_bytes), "rt", errors="replace") as fh:
+        for line in fh:
+            parts = line.split("\t")
+            if len(parts) != 3 or not parts[1].isdigit():
+                continue
+            ln = int(parts[1])
+            if not 8 <= ln <= 32:
+                continue
+            try:
+                n = int(ipaddress.IPv4Address(parts[0]))
+            except ValueError:
+                continue
+            hit = want.get((n >> (32 - ln), ln))
+            if not hit:
+                continue
+            origin = next((int(x) for x in re.split(r"[_,]", parts[2].strip()) if x.isdigit()), 0)
+            if not 0 < origin <= 4294967295:
+                continue
+            for ip in hit:
+                if ln > best.get(ip, (-1, 0))[0]:
+                    best[ip] = (ln, origin)
+    return {ip: asn for ip, (_, asn) in best.items()}
 
 
 def parse_plan(body: bytes | None) -> str | None:
@@ -269,10 +481,20 @@ def parse_fingerprints(detail) -> list[Fingerprint]:
 
 
 @dataclass(slots=True)
+class OAHost:
+    frameworks: set = field(default_factory=set)
+    asn: int = 0
+    cc: str = ""
+
+
+@dataclass(slots=True)
 class HostAggregate:
-    """Counts of addresses. Deliberately has nowhere to put an address."""
+    """offensive.agency's host records, folded per ADDRESS: a second record for an address merges
+    into the first, so an address is never counted twice for one framework."""
     records: int = 0
     malformed: int = 0
+    duplicates: int = 0                                      # records for an address already seen
+    hosts: dict[str, OAHost] = field(default_factory=dict)  # address -> frameworks and network
     #: (framework, asn or 0 when unknown, country or '') -> addresses. Framework '*' is every
     #: framework together with each address counted ONCE: summing the per-framework rows would
     #: count an address running two frameworks twice.
@@ -283,11 +505,14 @@ class HostAggregate:
 
 
 def aggregate_hosts(agg: HostAggregate, data) -> HostAggregate:
-    """Fold one page of /hosts into `agg`. An address running two frameworks counts once in
-    each, which is how the source counts it too."""
+    """Fold one page of /hosts into `agg`. An address running two frameworks counts once in each,
+    which is how the source counts it too; an address listed twice is one address. `active` and
+    `by_network` here are the source's own counts (before decoys), which `check_oa_counts_agree`
+    compares with the framework list; `oa_counts` gives the stored ones."""
     for h in data if isinstance(data, list) else []:
         agents = h.get("agents") if isinstance(h, dict) else None
-        if not isinstance(agents, list) or not isinstance(h.get("ip"), str):
+        ip = canonical_ip(h.get("ip")) if isinstance(h, dict) and isinstance(h.get("ip"), str) else None
+        if not isinstance(agents, list) or ip is None:
             agg.malformed += 1
             continue
         agg.records += 1
@@ -298,18 +523,36 @@ def aggregate_hosts(agg: HostAggregate, data) -> HostAggregate:
         cc = cc if re.fullmatch(r"[A-Z]{2}", cc) else ""
         if asn and isinstance(net.get("org"), str) and net["org"].strip():
             agg.orgs.setdefault(asn, net["org"].strip()[:200])
-        agg.by_network[("*", asn, cc)] += 1
-        seen = set()
+        known = agg.hosts.get(ip)
+        if known is None:
+            known = agg.hosts[ip] = OAHost(set(), asn, cc)
+            agg.by_network[("*", asn, cc)] += 1
+        else:
+            agg.duplicates += 1
         for a in agents:
             slug = a.get("slug") if isinstance(a, dict) else None
-            if not isinstance(slug, str) or not SLUG.match(slug) or slug in seen:
+            if not isinstance(slug, str) or not SLUG.match(slug) or slug in known.frameworks:
                 continue
-            seen.add(slug)
-            agg.by_network[(slug, asn, cc)] += 1
+            known.frameworks.add(slug)
+            agg.by_network[(slug, known.asn, known.cc)] += 1
             agg.active[slug] += 1
             if a.get("level") == "confirmed":
                 agg.confirmed[slug] += 1
     return agg
+
+
+def oa_counts(agg: HostAggregate, decoys: dict[str, str]) -> tuple[Counter, int, Counter]:
+    """(addresses per framework, distinct addresses, per (framework, asn, cc)) without decoys."""
+    active, by_network, total = Counter(), Counter(), 0
+    for ip, h in agg.hosts.items():
+        if ip in decoys:
+            continue
+        total += 1
+        by_network[("*", h.asn, h.cc)] += 1
+        for slug in h.frameworks:
+            active[slug] += 1
+            by_network[(slug, h.asn, h.cc)] += 1
+    return active, total, by_network
 
 
 def parse_timeline(data) -> tuple[list[tuple[date, str, int]], list[date]]:
