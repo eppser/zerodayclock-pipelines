@@ -17,7 +17,7 @@ from datetime import date
 from zdc_crowdsec.evals import ERROR, INFO, WARN, EvalResult
 
 from .db import IPV4
-from .models import Status
+from .models import HostAggregate, ShodanFramework, Status
 
 #: offensive.agency endpoints a run cannot do without.
 OA_CRITICAL = ("status", "agents", "timeline")
@@ -54,7 +54,20 @@ class Facts:
     sh_totals: dict[str, int] = field(default_factory=dict)       # frameworks with every rule answered
     sh_incomplete: list[str] = field(default_factory=list)        # frameworks left out today
     sh_anchor_totals: dict[str, int] = field(default_factory=dict)
-    sh_facet_short: list[str] = field(default_factory=list)       # rules whose network breakdown fell short
+    sh_addresses: dict[str, int] = field(default_factory=dict)    # framework -> addresses (decoys removed)
+    sh_frameworks: list[ShodanFramework] = field(default_factory=list)
+    sh_split_requests: int = 0                                    # rules split because over 1,000 addresses
+    sh_unplaced: int = 0                                          # kept addresses with no network found
+    sh_placed_of: int = 0
+    sh_decoy_services: dict[str, int] = field(default_factory=dict)
+    routing_error: str | None = None
+    # ---- decoys (found by Shodan, applied to both sources): address -> reason
+    decoys: dict[str, str] = field(default_factory=dict)
+    decoys_known: bool = False                                    # Shodan's decoy search ran this run
+    oa_agg: HostAggregate | None = None
+    #: source -> its stored addresses and their frameworks, for the combined count
+    host_sets: dict[str, dict[str, set]] = field(default_factory=dict)
+    oa_decoys: int = 0
     # ---- both
     computed_rows: int = 0
     stored_rows: int = 0
@@ -185,6 +198,11 @@ def check_shodan_reachable(f: Facts) -> EvalResult:
     ok = f.sh_info_status == 200 and f.sh_plan is not None
     hint = (" - Shodan refused SHODAN_API_KEY (revoked or mistyped): issue a new key and update the "
             "repository secret" if f.sh_info_status in (401, 403) else "")
+    if ok and f.sh_plan == "oss":
+        # The ip facet answers 403 on the free plan: every rule would fail one by one.
+        return EvalResult("shodan_reachable", ERROR, False,
+                          "SHODAN_API_KEY is on the free 'oss' plan, which has no ip facet: the run needs a "
+                          "Membership key or higher", {"status": f.sh_info_status, "plan": f.sh_plan})
     return EvalResult("shodan_reachable", ERROR, ok,
                       f"Shodan accepted the key (plan: {f.sh_plan})" if ok
                       else f"Shodan api-info answered {f.sh_info_status}{hint}",
@@ -193,7 +211,8 @@ def check_shodan_reachable(f: Facts) -> EvalResult:
 
 def check_shodan_rules(f: Facts) -> EvalResult:
     """A framework with one unanswered rule is LEFT OUT for the day rather than stored short: a
-    partial sum would read as a real fall. A few such gaps pass with the frameworks named; more
+    partial sum would read as a real fall. A rule counts as unanswered when it, or its honeypot part,
+    returned no count or could not be resolved to addresses. A few such gaps pass with the frameworks named; more
     than a tenth of all rules failing is an outage or a plan change."""
     share = len(f.sh_rule_errors) / f.sh_rules if f.sh_rules else 1.0
     ok = f.sh_rules > 0 and share <= 0.10
@@ -211,7 +230,8 @@ def check_shodan_not_empty(f: Facts) -> EvalResult:
     looks like. It is not what the internet looks like."""
     total = sum(f.sh_totals.values())
     return EvalResult("shodan_not_silently_empty", ERROR, total > 0,
-                      f"{total:,} services across {sum(1 for v in f.sh_totals.values() if v)} frameworks"
+                      f"{total:,} services on {f.sh_addresses.get('*', 0):,} addresses across "
+                      f"{sum(1 for v in f.sh_totals.values() if v)} frameworks (decoys removed)"
                       if total else "every rule answered and none found a service", {"services": total})
 
 
@@ -226,14 +246,34 @@ def check_shodan_anchor(f: Facts) -> EvalResult:
                       {"zero": zero})
 
 
-def check_shodan_facets(f: Facts) -> EvalResult:
-    """The per-network breakdown should add up to (nearly) the rule's total. It falls short when
-    the breakdown is cut at its size limit, and then small networks are missing from the page."""
-    return EvalResult("shodan_network_breakdown_complete", WARN, not f.sh_facet_short,
-                      "every rule's network breakdown covers its total" if not f.sh_facet_short
-                      else f"{len(f.sh_facet_short)} rule(s) have a network breakdown below 80% of the "
-                           f"total or cut at the size limit: {_n(f.sh_facet_short)}",
-                      {"rules": sorted(f.sh_facet_short)})
+def check_shodan_networks(f: Facts) -> EvalResult:
+    """Each Shodan address is placed in its network from RouteViews prefix-to-AS. An address with
+    no network still counts in the totals but is missing from the per-network page. A few are
+    normal (IPv6, unannounced space); many, or no file at all, warn."""
+    share = f.sh_unplaced / f.sh_placed_of if f.sh_placed_of else 0.0
+    ok = f.routing_error is None and share <= 0.05
+    return EvalResult("shodan_networks_placed", WARN, ok,
+                      (f"the prefix-to-AS file could not be read ({f.routing_error[:100]}); every Shodan address "
+                       "is unplaced today") if f.routing_error
+                      else f"{f.sh_placed_of - f.sh_unplaced:,} of {f.sh_placed_of:,} addresses placed in a network",
+                      {"unplaced": f.sh_unplaced, "addresses": f.sh_placed_of, "share": round(share, 4)})
+
+
+def check_decoys(f: Facts) -> EvalResult:
+    """How many addresses were left out as decoys, and the services they carried. Diagnostic: a
+    decoy appearing is news, not a fault. Without Shodan this run, offensive.agency is stored
+    with no decoy filter of ours (its own removal still applies), and that is said."""
+    if not f.decoys_known:
+        return EvalResult("decoys_removed", INFO, True,
+                          "Shodan's decoy search did not run: offensive.agency stored with its own decoy removal only", {})
+    by = {}
+    for reason in f.decoys.values():
+        by[reason] = by.get(reason, 0) + 1
+    services = sum(f.sh_decoy_services.values())
+    return EvalResult("decoys_removed", INFO, True,
+                      f"{len(f.decoys):,} decoy address(es) left out ({', '.join(f'{v} {k}' for k, v in sorted(by.items())) or 'none'}), "
+                      f"carrying {services:,} matched services; {f.oa_decoys:,} of them also listed by offensive.agency",
+                      {"addresses": len(f.decoys), "by_reason": by, "services": services, "in_offensive_agency": f.oa_decoys})
 
 
 # ---- both --------------------------------------------------------------------
@@ -311,8 +351,8 @@ OA_CHECKS = (check_oa_reachable, check_oa_fresh, check_oa_snapshot_consistent, c
              check_oa_hosts_complete, check_oa_counts_agree, check_oa_rules, check_oa_timeline,
              check_registry)
 SHODAN_CHECKS = (check_shodan_reachable, check_shodan_rules, check_shodan_not_empty,
-                 check_shodan_anchor, check_shodan_facets)
-COMMON_CHECKS = (check_persisted, check_bodies_kept, check_storage)
+                 check_shodan_anchor, check_shodan_networks)
+COMMON_CHECKS = (check_persisted, check_bodies_kept, check_storage, check_decoys)
 REPORT_CHECKS = (check_no_secret_in_report, check_no_address_in_report)
 
 

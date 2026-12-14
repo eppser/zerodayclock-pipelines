@@ -2,12 +2,15 @@
 
 Runs only when AOF_TEST_DATABASE_URL points at a THROWAWAY database that has every migration
 applied (CI's service container; never a Supabase project: the cleanup truncates the
-insert-only tables). All data is synthetic; the only address used is the placeholder 1.2.3.4.
+insert-only tables). All data is synthetic. Addresses are assembled at run time (offensive.agency's
+hosts in 192.x, Shodan's services in 100.x, both routed by a fake prefix-to-AS table) so none sits
+in this file as a literal; 1.2.3.4 is the placeholder for "an address that must not appear".
 """
 
 from __future__ import annotations
 
 import gzip
+import itertools
 import json
 import os
 from datetime import date, datetime, timedelta, timezone
@@ -45,8 +48,16 @@ def resp(body, status=200, error=None, url="https://api.test/x") -> c.Response:
     return c.Response(url, status, raw, error, now, now)
 
 
-def host(asn, cc, *agents, org="Synthetic Hosting") -> dict:
-    return {"ip": "1.2.3.4", "active": True, "first_seen": str(D), "last_seen": str(D),
+_HOST_N = itertools.count(1)
+
+
+def oa_ip(n: int) -> str:
+    return ".".join(("192", str(n // 250), "2", str(n % 250 + 1)))
+
+
+def host(asn, cc, *agents, org="Synthetic Hosting", ip=None) -> dict:
+    """One host record; each gets an address of its own unless `ip` names one."""
+    return {"ip": ip or oa_ip(next(_HOST_N)), "active": True, "first_seen": str(D), "last_seen": str(D),
             "agents": [{"slug": s, "level": lvl, "ports": [8787]} for s, lvl in agents],
             "network": {"asn": f"AS{asn}" if asn else None, "country": cc, "kind": "hosting", "org": org}}
 
@@ -102,35 +113,87 @@ class FakeHttp:
     requests = 0
 
 
+def sh_ip(asn: int, rule: int, i: int) -> str:
+    """Shodan's i-th service for a rule in network `asn` (0 = an address no prefix covers)."""
+    return ".".join(("100", str(asn - 64400 if asn else 0), str(rule), str(i + 1)))
+
+
 class FakeShodan:
-    def __init__(self, totals=None, info=None, errors=()):
+    """Shodan's host/count. `totals` maps a rule's match to (services, {asn: services}); every
+    service is on an address of its own, on port 8000-8002. `extra` adds services on named
+    addresses: {match: {address: services}}. `honeypot` tags the first k services of a match.
+    The ip facet answers at most `ip_cap` addresses, as Shodan's does at 1,000."""
+
+    def __init__(self, totals=None, info=None, errors=(), extra=None, honeypot=None, ip_cap=1000):
         self.totals = totals or {"product:ARTEX": (30, {64500: 20, 64502: 10}), 'http.title:"ARTEX console"': (5, {64500: 5}),
                                  "product:PentAGI": (8, {64501: 8})}
         self._info, self.errors, self.http, self.queries = info, set(errors), FakeHttp(), []
+        self.extra, self.honeypot, self.ip_cap, self.facets = extra or {}, honeypot or {}, ip_cap, []
+
+    def services(self, match):
+        """[(address, port, tagged)] for one rule."""
+        rule = list(self.totals).index(match) + 1
+        out = [(sh_ip(a, rule, j), 8000 + j % 3) for a, n in self.totals[match][1].items() for j in range(n)]
+        out += [(ip, 9000 + j) for ip, n in self.extra.get(match, {}).items() for j in range(n)]
+        k = self.honeypot.get(match, 0)
+        return [(ip, port, i < k) for i, (ip, port) in enumerate(out)]
 
     def info(self):
         self.http.requests += 1
-        return self._info or resp({"plan": "oss", "query_credits": 0}, url="https://api.shodan.io/api-info")
+        return self._info or resp({"plan": "dev", "query_credits": 100}, url="https://api.shodan.io/api-info")
 
     def count(self, query, facets=""):
         self.http.requests += 1
         self.queries.append(query)
+        self.facets.append(facets)
         url = "https://api.shodan.io/shodan/host/count?query=" + query.split(" ")[0]
         match = next(m for m in self.totals if query.startswith(m))
         if match in self.errors:
             return resp(None, 503, "HTTP 503: unavailable", url=url)
-        total, asn = self.totals[match]
-        return resp({"matches": [], "total": total, "facets": {"asn": [{"value": f"as{a}", "count": n} for a, n in asn.items()]}}, url=url)
+        words = query[len(match):].split()
+        rows = [r for r in self.services(match)
+                if ("tag:honeypot" not in words or r[2])
+                and all(r[1] == int(w[5:]) for w in words if w.startswith("port:"))
+                and all(r[1] != int(w[6:]) for w in words if w.startswith("-port:"))]
+        name, _, size = facets.partition(":")
+        values: dict = {}
+        for ip, port, _ in rows:
+            if name in ("ip", "port"):                  # the only facets this fake knows
+                v = ip if name == "ip" else port
+                values[v] = values.get(v, 0) + 1
+        cap = min(int(size or 0), self.ip_cap) if name == "ip" else int(size or 0)
+        top = sorted(values.items(), key=lambda kv: -kv[1])[:cap]
+        return resp({"matches": [], "total": len(rows), "facets": {name: [{"value": v, "count": n} for v, n in top]}}, url=url)
+
+
+class FakeRouting:
+    """CAIDA's creation log and prefix-to-AS file, shrunk: 100.N.0.0/16 is announced by 64400+N,
+    192/8 (offensive.agency's fixtures) by 64501. 100.0.x is announced by nobody."""
+    FILE = "2030/01/routeviews-rv2-20300110-1200.pfx2as.gz"
+
+    def __init__(self, down=False):
+        self.down, self.requests = down, 0
+
+    def get(self, url):
+        self.requests += 1
+        if self.down:
+            return resp(None, 503, "HTTP 503: unavailable", url=url)
+        if url == models.PFX2AS_LOG:
+            return resp(f"# log\n1 1 {self.FILE}\n".encode(), url=url)
+        table = "\n".join([*(f"100.{n}.0.0\t16\t{64400 + n}" for n in range(100, 111)), ".".join(("192", "0", "0", "0")) + "\t8\t64501"])
+        return resp(gzip.compress(table.encode()), url=url)
 
 
 AOF_TABLES = ("aof_derived.network_day", "aof_derived.framework_day", "aof_core.detection_rules",
               "aof_core.network_names", "aof_core.frameworks", "aof_raw.fetches", "aof_raw.bodies")
+#: The one table allowed to hold addresses (0210).
+PRIVATE = "aof_private.hosts"
 
 
 @pytest.fixture()
 def conn():
     def clean(k):
-        k.execute("truncate " + ", ".join(AOF_TABLES) + " cascade")
+        k.execute("truncate " + ", ".join((PRIVATE, *AOF_TABLES)) + " cascade")
         k.execute("delete from raw.pipeline_runs where pipeline = 'aof'")
         k.execute("delete from net_core.networks where asn in (64500)")
         k.commit()
@@ -163,11 +226,12 @@ class FakeRegistries:
         return resp(f"2|{rir}|20261128|5|19830613|20261127|+0000\n{self.ROWS[rir]}\n".encode(), url=url)
 
 
-def go(oa=None, shodan=None, today=TODAY, both=True, registries=None):
+def go(oa=None, shodan=None, today=TODAY, both=True, registries=None, routing=None, cfg=CFG, report=None):
     oa = oa if oa is not None or not both else FakeOA()
     shodan = shodan if shodan is not None or not both else FakeShodan()
-    return aof_run.run(oa, shodan, CFG, psycopg.connect(DSN), trigger="test", today=today, secrets=(KEY,),
-                       registries=registries)
+    return aof_run.run(oa, shodan, cfg, psycopg.connect(DSN), trigger="test", today=today, secrets=(KEY,),
+                       registries=registries, routing=routing if routing is not None else FakeRouting(),
+                       report_path=None if report is None else str(report))
 
 
 def q(conn, sql, *a):
@@ -193,6 +257,107 @@ def test_a_run_stores_both_sources_each_under_its_own_day(conn):
     assert nets[("shodan", "artex", 64500, "")] == 25 and nets[("shodan", "artex", 64502, "")] == 10
     ok, err, notes = q(conn, "select ok, error, notes from raw.pipeline_runs where pipeline = 'aof'")[0]
     assert ok and err is None and notes["config_sha256"] == CFG.sha256 and notes["days"] == {"offensive_agency": str(D), "shodan": str(TODAY)}
+    # every service of the fake is on an address of its own: addresses = services here
+    assert fw(conn, "shodan", "addresses_7d") == {(str(TODAY), "artex"): 35, (str(TODAY), "pentagi"): 8, (str(TODAY), "*"): 43}
+    # both, de-duplicated by address, under the run's date; the fixtures share no address
+    assert fw(conn, "combined", "addresses_7d") == {(str(TODAY), "artex"): 39, (str(TODAY), "pentagi"): 10, (str(TODAY), "*"): 48}
+    assert q(conn, f"select source_id, count(*), count(*) filter (where decoy is not null) from {PRIVATE} group by 1 order by 1") == [
+        ("offensive_agency", 6, 0), ("shodan", 43, 0)]          # one row per (framework, address): host 2 runs two
+
+
+def test_an_address_counts_once_per_framework_and_once_overall_across_both_sources(conn):
+    """The owner's rule: an address may run several frameworks, never the same one twice. Here a
+    Shodan address carries two ARTEX rules and is also listed by offensive.agency for ARTEX and
+    PentAGI; it counts once for ARTEX, once for PentAGI and once in "*", in every source."""
+    shared = HOSTS[1]["ip"]                                                # artex + pentagi at offensive.agency
+    sh = FakeShodan(extra={"product:ARTEX": {shared: 2}, 'http.title:"ARTEX console"': {shared: 1},
+                           "product:PentAGI": {shared: 1}})
+    assert go(shodan=sh) == 0
+    assert fw(conn, "shodan", "services_7d")[(str(TODAY), "artex")] == 38          # every service still counted
+    assert fw(conn, "shodan", "addresses_7d") == {(str(TODAY), "artex"): 36, (str(TODAY), "pentagi"): 9, (str(TODAY), "*"): 44}
+    assert fw(conn, "combined", "addresses_7d") == {(str(TODAY), "artex"): 39, (str(TODAY), "pentagi"): 10, (str(TODAY), "*"): 48}
+    assert q(conn, f"select framework, services from {PRIVATE} where source_id = 'shodan' and ip = %s::inet order by 1", shared) == [
+        ("artex", 3), ("pentagi", 1)]
+
+
+def test_a_decoy_is_left_out_of_every_count_and_kept_with_its_reason(conn, tmp_path):
+    """A honeypot tag on one service makes the whole address a decoy; so does carrying more
+    services than the ceiling. Both are removed from Shodan, offensive.agency and the combined
+    count, and stored privately with the reason."""
+    tagged, stacked = HOSTS[0]["ip"], sh_ip(64500, 9, 0)                     # the first is also an offensive.agency host
+    sh = FakeShodan(extra={"product:ARTEX": {tagged: 2, stacked: 15}, 'http.title:"ARTEX console"': {stacked: 6}})
+    real = sh.services
+
+    def services(match):                                               # tag one service of `tagged` only
+        return [(ip, port, ip == tagged and port == 9000) for ip, port, _ in real(match)]
+    sh.services = services
+    assert go(shodan=sh, report=tmp_path / "r.json") == 0
+    assert fw(conn, "shodan", "services_7d")[(str(TODAY), "artex")] == 35        # 2 + 21 decoy services left out
+    assert fw(conn, "shodan", "addresses_7d")[(str(TODAY), "artex")] == 35
+    assert fw(conn, "offensive_agency", "active_7d_addresses") == {
+        (str(D), "artex"): 3, (str(D), "pentagi"): 2, (str(D), "*"): 4}             # the tagged host is gone from the source too
+    assert dict(q(conn, f"select host(ip), decoy from {PRIVATE} where decoy is not null and source_id = 'shodan'")) == {
+        tagged: "shodan_honeypot_tag", stacked: "too_many_services"}
+    assert q(conn, f"select decoy from {PRIVATE} where source_id = 'offensive_agency' and ip = %s::inet", tagged) == [("shodan_honeypot_tag",)]
+    report = (tmp_path / "r.json").read_text()
+    assert tagged not in report and stacked not in report
+    assert json.loads(report)["shodan"]["decoys_by_reason"] == {"shodan_honeypot_tag": 1, "too_many_services": 1}
+
+
+def test_a_rule_over_the_ip_facet_cap_is_split_until_every_part_fits(conn, monkeypatch):
+    """ARTEX's first rule has 30 addresses against a cap of 12: split by port into three parts of
+    11, 10 and 9 and a remainder of none, each read in one request."""
+    monkeypatch.setattr(models, "IP_FACET_CAP", 12)
+    sh = FakeShodan(ip_cap=12)
+    assert go(shodan=sh) == 0
+    assert fw(conn, "shodan", "addresses_7d") == {(str(TODAY), "artex"): 35, (str(TODAY), "pentagi"): 8, (str(TODAY), "*"): 43}
+    assert any(" -port:" in qq for qq in sh.queries) and "port:50" in sh.facets
+
+
+def test_a_rule_that_cannot_be_resolved_to_addresses_leaves_its_framework_out(conn, monkeypatch):
+    """Over the cap after every split (all services on one port here, cap 1): never stored short."""
+    monkeypatch.setattr(models, "IP_FACET_CAP", 1)
+    monkeypatch.setattr(models, "SPLIT_FIELDS", ("port",))
+    assert go(shodan=FakeShodan(ip_cap=1, totals={"product:ARTEX": (2, {64500: 1, 64502: 1}),
+                                                  'http.title:"ARTEX console"': (1, {64500: 1}), "product:PentAGI": (1, {64501: 1})})) == 1
+    assert fw(conn, "shodan", "services_7d") == {}
+    (err,) = q(conn, "select error from raw.pipeline_runs where pipeline = 'aof'")[0]
+    assert "shodan_rules_answered" in err
+
+
+def test_no_combined_count_unless_every_source_stored(conn):
+    """A union missing a source would read as a fall: Shodan failing, or a run of one source,
+    stores no combined row for the day."""
+    go(shodan=FakeShodan(errors={"product:PentAGI", 'http.title:"ARTEX console"'}))
+    assert fw(conn, "offensive_agency", "active_7d_addresses") and fw(conn, "combined", "addresses_7d") == {}
+    go(shodan=None, both=False, oa=FakeOA())
+    assert fw(conn, "combined", "addresses_7d") == {}
+
+
+def test_without_the_prefix_file_shodan_is_stored_unplaced_and_warns(conn, tmp_path):
+    assert go(routing=FakeRouting(down=True), report=tmp_path / "r.json") == 0
+    assert fw(conn, "shodan", "services_7d")[(str(TODAY), "artex")] == 35
+    assert q(conn, "select sum(value) from aof_derived.network_day where source_id = 'shodan' and asn = 0")[0][0] == 43
+    checks = {c["name"]: c for c in json.loads((tmp_path / "r.json").read_text())["checks"]}
+    assert checks["shodan_networks_placed"]["passed"] is False
+
+
+def test_hosts_unseen_for_ninety_days_are_deleted(conn):
+    go()
+    old = D - timedelta(days=200)
+    conn.execute(f"update {PRIVATE} set first_seen = %s, last_seen = %s where source_id = 'shodan'", (old, old))
+    conn.commit()
+    go()
+    assert q(conn, f"select count(*) from {PRIVATE} where last_seen < %s", D - timedelta(days=90))[0][0] == 0
+    assert q(conn, f"select count(*) from {PRIVATE} where source_id = 'shodan'")[0][0] == 43       # re-seen today, back
+
+
+def test_a_host_seen_again_on_a_later_day_counts_its_days(conn):
+    go()
+    go(today=TODAY + timedelta(days=1))
+    go(today=TODAY + timedelta(days=1))                                      # the same day twice is one day
+    rows = q(conn, f"select first_seen, last_seen, days_seen from {PRIVATE} where source_id = 'shodan' limit 1")
+    assert rows == [(TODAY, TODAY + timedelta(days=1), 2)]
 
 
 def test_frameworks_and_detection_rules_are_stored(conn):
@@ -211,15 +376,21 @@ def test_every_request_is_recorded_and_no_address_is_stored_anywhere(conn):
     assert by["hosts:0"] == ("carries_addresses", False, 3) and by["hosts:1"] == ("carries_addresses", False, 2)
     for kept in ("status", "agents", "agent:artex", "timeline", "stats", "clusters", "c2", "map", "facets"):
         assert by[kept][:2] == (None, True), kept
-    # Every text column and every stored body in the three schemas, searched for the address
-    # the fake host list carries. This is the test of "no address is stored".
+    # Every text column and every stored body outside aof_private, searched for every address
+    # either fake hands out. This is the test of "addresses are stored in one table only".
+    addresses = {str(ip) for (ip,) in q(conn, f"select host(ip) from {PRIVATE}")}
+    assert len(addresses) == 5 + 43
     for table in AOF_TABLES:
         for (row,) in q(conn, f"select to_jsonb(t) - 'body_gz' from {table} t"):   # noqa: S608 - fixed list
-            assert "1.2.3.4" not in json.dumps(row), table
+            text = json.dumps(row)
+            assert not any(a in text for a in addresses), table
     bodies = q(conn, "select content_hash from aof_raw.bodies")
     assert bodies
     for (h,) in bodies:
-        assert b"1.2.3.4" not in db.body_of(conn, h)
+        body = db.body_of(conn, h)
+        assert not any(a.encode() in body for a in addresses)
+    sh = {e: w for e, w in q(conn, "select endpoint, body_withheld from aof_raw.fetches where source_id = 'shodan'")}
+    assert sh["count:artex#1"] == "carries_addresses" and sh["pfx2as"] == "registry_file"
 
 
 def test_a_kept_body_is_replayable_and_stored_once(conn):
@@ -237,8 +408,10 @@ def test_shodan_queries_are_windowed_and_exclusive(conn):
     sh = FakeShodan()
     go(shodan=sh)
     since = (TODAY - timedelta(days=6)).strftime("%d/%m/%Y")
-    assert sh.queries == [f"product:ARTEX after:{since}", f'http.title:"ARTEX console" -product:ARTEX after:{since}',
-                          f"product:PentAGI after:{since}"]
+    rules = [f"product:ARTEX after:{since}", f'http.title:"ARTEX console" -product:ARTEX after:{since}',
+             f"product:PentAGI after:{since}"]
+    assert sh.queries == [x for r in rules for x in (r, r + " tag:honeypot")]     # each rule, then its honeypot part
+    assert set(sh.facets) == {models.IP_FACETS}
     assert q(conn, "select count(*) from aof_raw.fetches where url ~* '[?&]key='")[0][0] == 0
 
 
@@ -393,7 +566,7 @@ def test_the_store_refuses_an_address_even_when_asked_to_keep_the_body(conn):
 
 def test_nothing_is_reachable_by_the_public_roles(conn):
     for role in ("anon", "authenticated"):
-        for target in (*AOF_TABLES, "aof_core.source_manifest"):
+        for target in (*AOF_TABLES, PRIVATE, "aof_core.source_manifest"):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 conn.execute(f"set local role {role}")
                 conn.execute(f"select 1 from {target} limit 1")           # noqa: S608 - fixed list
@@ -402,7 +575,10 @@ def test_nothing_is_reachable_by_the_public_roles(conn):
             conn.execute(f"set local role {role}")
             conn.execute("select public.agentic_c2_atlas()")
         conn.rollback()
-    assert q(conn, "select count(*) from pg_tables where schemaname in ('aof_raw','aof_core','aof_derived') and not (rowsecurity)")[0][0] == 0
+    assert q(conn, "select count(*) from pg_tables where schemaname in ('aof_raw','aof_core','aof_derived','aof_private') and not (rowsecurity)")[0][0] == 0
+    # the address table: RLS forced, no policy, so only a role that bypasses RLS reads it
+    assert q(conn, "select relforcerowsecurity from pg_class where oid = 'aof_private.hosts'::regclass") == [(True,)]
+    assert q(conn, "select count(*) from pg_policies where schemaname = 'aof_private'")[0][0] == 0
 
 
 def test_the_pipeline_is_registered_with_the_watchdog_and_the_method_registry(conn):
@@ -430,7 +606,7 @@ def test_the_document_carries_per_network_aggregates_from_both_sources(conn):
     assert [(f["slug"], f["oa"], f["shodan"], f["rules"]) for f in d["frameworks"]] == [("artex", 4, 35, 2), ("pentagi", 2, 8, 1)]
     assert {s["id"]: (s["unit"], s["attribution"]) for s in d["sources"]} == {
         "offensive_agency": ("addresses", "offensive.agency, data by ONYPHE"), "shodan": ("services", "Shodan"),
-        "rir": ("registrations", "RIRs")}
+        "rir": ("registrations", "RIRs"), "combined": ("addresses", "offensive.agency, data by ONYPHE; Shodan")}
     nodes = {n["a"]: n for n in d["nodes"]}
     assert set(nodes) == {64500, 64501, 64502}                                   # asn 0 is counted in `unplaced`, not drawn
     a = nodes[64500]
@@ -490,7 +666,7 @@ def test_one_unanswered_rule_under_the_bar_leaves_only_its_framework_out(conn):
 def test_a_host_page_is_withheld_even_when_no_address_is_detectable_in_it(conn):
     """The host list is withheld because of what it IS, not because a pattern matched: these
     records carry only a loopback address, which the detector deliberately ignores."""
-    hosts = [dict(h, ip="127.0.0.1") for h in HOSTS]
+    hosts = [dict(h, ip=".".join(("127", "0", "0", str(i + 1)))) for i, h in enumerate(HOSTS)]
     assert go(oa=FakeOA(hosts=hosts)) == 0
     assert set(q(conn, "select body_withheld, stored_hash from aof_raw.fetches where endpoint like 'hosts:%%'")) == {("carries_addresses", None)}
 

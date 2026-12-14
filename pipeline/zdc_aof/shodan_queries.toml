@@ -21,6 +21,11 @@
 
 window_days = 7          # "active" = seen in the last 7 days, the same window offensive.agency uses
 min_interval_seconds = 1.1
+# DECOYS (2026-12-14). An address is left out of every count, for both sources, when Shodan tags
+# any service our rules match on it as a honeypot, or when it carries more matched services than
+# this. Measured that day: the most any real console showed was 4; one Azure decoy showed 1,365
+# ARTEX pages (and ~1,650 services in all), a third of ARTEX's total on its own.
+max_services_per_ip = 20
 
 [[framework]]
 slug = "artex"

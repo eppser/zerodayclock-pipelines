@@ -4,10 +4,15 @@
     python -m zdc_aof.run --dry-run             # fetch, parse and check; write nothing
     python -m zdc_aof.run --sources shodan      # one source (the run then reports only its checks)
 
-TWO SOURCES, ONE RUN, TWO COMMITS. offensive.agency and Shodan are collected one after the
-other and each commits on its own, so one failing never discards the other's day. The run is
-`ok` only if both pass: the watchdog reads the last successful run, so either source dying
-turns the pipeline overdue.
+TWO SOURCES, ONE RUN, THREE COMMITS. Shodan, then offensive.agency, each committing on its own so
+one failing never discards the other's day; then, if both passed, the two de-duplicated by
+address (source 'combined'). The run is `ok` only if both pass: the watchdog reads the last
+successful run, so either source dying turns the pipeline overdue.
+
+COUNTED PER ADDRESS, DECOYS REMOVED (owner decision 2026-12-14, migration 0210). Shodan goes first
+because it finds the decoys: an address on which Shodan tags a matched service as a honeypot, or
+that carries more matched services than `max_services_per_ip`, is left out of every count,
+offensive.agency's included. Addresses are stored in aof_private.hosts and nowhere else.
 
 NOTHING BUT THE REQUEST LOG IS WRITTEN FROM A SOURCE THAT FAILED ITS OWN CHECKS. A short host
 list or a framework with an unanswered rule would otherwise be stored as a fall in consoles, and
@@ -25,7 +30,8 @@ the offensive.agency collection (source 'rir'). It labels networks; it is not a 
 registry that fails warns and the networks it covers keep the country they had.
 
 THE LOG AND THE REPORT ARE PUBLIC. They carry per-framework totals and check results. No
-address, no network, no network name.
+address, no network, no network name. Shodan count bodies now name addresses (the ip facet), so
+`store_fetch` withholds them like offensive.agency's host pages.
 """
 
 from __future__ import annotations
@@ -59,10 +65,15 @@ OA_KEPT = ("timeline", "stats", "clusters", "c2", "map", "facets")
 OA_HOST_PAGE = 5000
 OA_MAX_HOST_PAGES = 40           # 200,000 addresses: far above today's ~5,600, and a stop for a looping `next`
 OA_INTERVAL = 0.5
-#: Time budget per source, counted from that source's own first request (client.Http). All three
-#: (420 + 240 + 420 s = 18 min) stay under the ingest job's 25-minute limit, so the run always
-#: reaches the point where it records how it ended.
+#: Time budget per source, counted from that source's own first request (client.Http). All four
+#: (420 + 240 + SHODAN + ROUTING) stay under the ingest job's limit (aof-pipeline.yml), so the run
+#: always reaches the point where it records how it ended.
 SOURCE_BUDGET_SECONDS = 420
+#: Shodan resolves every rule to addresses (one ip-facet request per rule, one for its honeypot
+#: part, more where a rule holds over 1,000 addresses): measured 2026-12-14, see the ADR.
+SHODAN_BUDGET_SECONDS = 600
+#: CAIDA's prefix-to-AS file (~3 MB) for the network of each Shodan address.
+ROUTING_BUDGET_SECONDS = 180
 #: The five registry files together: about 40 MB, normally under a minute.
 REGISTRY_BUDGET_SECONDS = 240
 
@@ -98,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
     shodan = None
     if db.SHODAN in sources:
         try:
-            shodan = Shodan(Http(cfg.min_interval_seconds, deadline_seconds=SOURCE_BUDGET_SECONDS),
+            shodan = Shodan(Http(cfg.min_interval_seconds, deadline_seconds=SHODAN_BUDGET_SECONDS),
                             os.environ.get("SHODAN_API_KEY", ""))
         except ValueError as e:
             log.error("%s", e)
@@ -106,13 +117,15 @@ def main(argv: list[str] | None = None) -> int:
     oa = OffensiveAgency(Http(OA_INTERVAL, deadline_seconds=SOURCE_BUDGET_SECONDS)) if db.OA in sources else None
     # One attempt per URL: the retry is the mirror (see models.REGISTRY_URLS).
     registries = Http(0.0, timeout=90, retries=1, deadline_seconds=REGISTRY_BUDGET_SECONDS) if oa else None
+    routing = Http(0.0, timeout=120, retries=2, deadline_seconds=ROUTING_BUDGET_SECONDS) if shodan else None
     conn = None if args.dry_run else psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=60)
     return run(oa, shodan, cfg, conn, trigger=args.trigger, report_path=args.report,
-               secrets=(os.environ.get("SHODAN_API_KEY", ""),), registries=registries)
+               secrets=(os.environ.get("SHODAN_API_KEY", ""),), registries=registries, routing=routing)
 
 
 def run(oa, shodan, cfg: models.Config, conn, *, trigger: str = "manual", report_path: str | None = None,
-        today: date | None = None, secrets: tuple[str, ...] = (), registries: Http | None = None) -> int:
+        today: date | None = None, secrets: tuple[str, ...] = (), registries: Http | None = None,
+        routing: Http | None = None) -> int:
     t_start = time.monotonic()
     today = today or datetime.now(timezone.utc).date()
     for secret in secrets:
@@ -126,11 +139,12 @@ def run(oa, shodan, cfg: models.Config, conn, *, trigger: str = "manual", report
         if conn:
             run_id = runs_db.start_run(conn, PIPELINE, "full", trigger, os.environ.get("GITHUB_SHA"))
             conn.commit()
-        for name, collect, client in ((db.OA, collect_offensive_agency, oa), (db.SHODAN, collect_shodan, shodan)):
+        # Shodan first: it finds the decoys that offensive.agency's counts leave out.
+        for name, collect, client in ((db.SHODAN, collect_shodan, shodan), (db.OA, collect_offensive_agency, oa)):
             if client is None:
                 continue
             try:
-                extra = {"registries": registries} if name == db.OA else {}
+                extra = {"registries": registries} if name == db.OA else {"routing": routing}
                 report[name] = collect(client, cfg, conn, run_id, facts, **extra)
                 if conn:
                     conn.commit()
@@ -146,12 +160,23 @@ def run(oa, shodan, cfg: models.Config, conn, *, trigger: str = "manual", report
                 else:
                     facts.sh_info_status, facts.sh_plan = 0, None
 
+        # ---- every source, de-duplicated by address: only when EVERY source stored this run. A
+        # union missing one source would read as a fall; a run of a subset (--sources) stores none.
+        if set(facts.host_sets) == set(db.ADDRESS_SOURCES):
+            report[db.COMBINED] = store_combined(conn, run_id, facts)
+        else:
+            report[db.COMBINED] = {"not_stored_because": "sources not stored this run: "
+                                   + ", ".join(sorted(set(db.ADDRESS_SOURCES) - set(facts.host_sets)))}
+            if conn:
+                conn.commit()
+
         if conn:
             newest = max([d for d in (report.get(db.OA, {}).get("stored_day"),
                                       report.get(db.SHODAN, {}).get("stored_day")) if d] or [None],
                          default=None)
             if newest:
                 report["network_days_pruned"] = db.prune_network_days(conn, date.fromisoformat(newest))
+                report["hosts_pruned"] = db.prune_hosts(conn, date.fromisoformat(newest))
             conn.commit()
             facts.schema_bytes = db.stored_bytes(conn)
 
@@ -159,7 +184,7 @@ def run(oa, shodan, cfg: models.Config, conn, *, trigger: str = "manual", report
         report["seconds"] = round(time.monotonic() - t_start, 1)
         report["checks"] = [_check(r) for r in results]
         if conn:
-            report["stored"] = db.summary(conn)
+            report["stored"] = {**db.summary(conn), "hosts": db.host_totals(conn)}
         facts.report_text = json.dumps(report, default=str)
         for c in evals.REPORT_CHECKS:
             r = c(facts)
@@ -293,6 +318,7 @@ def collect_offensive_agency(oa: OffensiveAgency, cfg: models.Config, conn, run_
         offset = int(m.group(1))
     facts.oa_hosts_counted, facts.oa_hosts_malformed = agg.records, agg.malformed
     facts.oa_counted_active = dict(agg.active)
+    facts.oa_agg = agg
 
     # ---- 5. status again: did the source update under us?
     env = fetch("status:after", "status", day)
@@ -304,8 +330,12 @@ def collect_offensive_agency(oa: OffensiveAgency, cfg: models.Config, conn, run_
         out["registry"] = {"files": facts.rir_files, "networks": facts.networks_named,
                            "registered": facts.networks_registered}
 
-    out.update({"requests": facts.oa_requests, "addresses": agg.records,
-                "active": {k: v for k, v in sorted(agg.active.items(), key=lambda kv: -kv[1])}})
+    active, total, by_network = models.oa_counts(agg, facts.decoys)
+    facts.oa_decoys = sum(1 for ip in agg.hosts if ip in facts.decoys)
+    out.update({"requests": facts.oa_requests, "records": agg.records, "addresses": len(agg.hosts),
+                "duplicate_records": agg.duplicates, "decoys_removed": facts.oa_decoys,
+                "decoys_known": facts.decoys_known,
+                "active": {k: v for k, v in sorted(active.items(), key=lambda kv: -kv[1])}})
 
     # ---- 7. derived rows, only from a source that passed its checks
     failed = [r.name for r in (c(facts) for c in evals.OA_CHECKS) if r.blocking]
@@ -315,10 +345,12 @@ def collect_offensive_agency(oa: OffensiveAgency, cfg: models.Config, conn, run_
         return out
     # A tracked framework with no address today is a measured zero, and gets a row saying so:
     # without it the framework would vanish from the day and read as "not listed".
-    fw_values = {(slug, "active_7d_addresses"): agg.active.get(slug, 0)
+    fw_values = {(slug, "active_7d_addresses"): active.get(slug, 0)
                  for slug in {*facts.oa_tracked, *agg.active}}
-    fw_values[("*", "active_7d_addresses")] = agg.records
-    computed = len(fw_values) + len(agg.by_network)
+    fw_values[("*", "active_7d_addresses")] = total
+    hosts = [(slug, ip, None, h.asn, facts.decoys.get(ip))
+             for ip, h in agg.hosts.items() for slug in sorted(h.frameworks)]
+    computed = len(fw_values) + len(by_network) + len(hosts)
     facts.computed_rows += computed
     if conn:
         db.upsert_frameworks(conn, agents, day)
@@ -328,13 +360,16 @@ def collect_offensive_agency(oa: OffensiveAgency, cfg: models.Config, conn, run_
             new_rules, retired = new_rules + n, retired + r
         out.update({"rules_new": new_rules, "rules_retired": retired})
         facts.stored_rows += db.replace_day(conn, run_id, db.OA, day, day, framework_values=fw_values,
-                                            network_values=dict(agg.by_network))
+                                            network_values=dict(by_network))
+        facts.stored_rows += db.upsert_hosts(conn, run_id, db.OA, day, hosts)
         db.upsert_network_names(conn, agg.orgs, day, registered)
         out["timeline_rows_changed"] = db.upsert_timeline(conn, run_id, timeline_rows, day)
     else:
         facts.stored_rows += computed
     out["stored_day"] = str(day)
-    log.info("offensive.agency: %s addresses across %s frameworks for %s", agg.records, len(agg.active), day)
+    facts.host_sets[db.OA] = models.oa_host_set(agg)
+    log.info("offensive.agency: %s addresses (%s decoys left out) across %s frameworks for %s",
+             total, facts.oa_decoys, len(active), day)
     return out
 
 
@@ -371,7 +406,51 @@ def lookup_registries(http: Http, conn, run_id, facts: Facts, day: date,
 
 # ---- Shodan ------------------------------------------------------------------
 
-def collect_shodan(shodan: Shodan, cfg: models.Config, conn, run_id, facts: Facts) -> dict:
+def resolve(shodan: Shodan, conn, run_id, facts: Facts, day: date, label: str, query: str,
+            depth: int = 0) -> tuple[Counter | None, int | None, str | None]:
+    """Services per address for `query`: (address -> services, total, error). One ip-facet request
+    when the rule holds at most 1,000 addresses; otherwise the query is split into a partition (by
+    port, then country, network, organisation) until every part fits. Every request is recorded;
+    its body names addresses, so `store_fetch` withholds it."""
+    r = shodan.count(query, models.IP_FACETS)
+    c = models.parse_count(r.body, r.error)
+    if c.error is not None:
+        c.error = db.scrub(redact(c.error))      # Shodan's own error text goes to a public log
+    _store(conn, run_id, db.SHODAN, f"count:{label}", day, r, record_count=c.total, error=c.error)
+    if c.error is not None:
+        return None, None, c.error
+    if c.ips_complete:
+        return Counter(c.ips), c.total, None
+    if c.ip_buckets < models.IP_FACET_CAP:
+        return None, c.total, f"{c.total - sum(c.ips.values())} services without a readable address"
+    if depth >= len(models.SPLIT_FIELDS):
+        return None, c.total, "over 1,000 addresses after every split"
+    f = models.SPLIT_FIELDS[depth]
+    r2 = shodan.count(query, f"{f}:{models.SPLIT_FACET_SIZE}")
+    c2 = models.parse_count(r2.body, r2.error)
+    err2 = db.scrub(redact(c2.error)) if c2.error is not None else None
+    _store(conn, run_id, db.SHODAN, f"count:{label}/{f}", day, r2, record_count=c2.total, error=err2)
+    if err2 is not None:
+        return None, c.total, err2
+    parts = models.split_queries(query, f, [v for v, _ in c2.values.get(f, [])])
+    if not parts:
+        return None, c.total, f"cannot split by {f}"
+    facts.sh_split_requests += 1
+    out: Counter = Counter()
+    for i, q in enumerate(parts):
+        sub, _, err = resolve(shodan, conn, run_id, facts, day, f"{label}/{f}{i}", q, depth + 1)
+        if err is not None:
+            return None, c.total, err
+        out.update(sub)
+    # The parts are counted seconds apart and Shodan's index moves meanwhile: a small difference
+    # is the index, a large one a partition that was not one.
+    if abs(sum(out.values()) - c.total) > max(5, c.total // 100):
+        return None, c.total, f"the parts add up to {sum(out.values())}, not {c.total}"
+    return out, c.total, None
+
+
+def collect_shodan(shodan: Shodan, cfg: models.Config, conn, run_id, facts: Facts,
+                   routing: Http | None = None) -> dict:
     day = facts.today
     out: dict = {"day": str(day), "window_days": cfg.window_days}
     r = shodan.info()
@@ -380,37 +459,50 @@ def collect_shodan(shodan: Shodan, cfg: models.Config, conn, run_id, facts: Fact
     _store(conn, run_id, db.SHODAN, "api-info", day, r)
     out["plan"] = facts.sh_plan
     if r.status != 200 or facts.sh_plan is None:
-        return out                       # a refused key: do not send 45 more requests to learn it again
+        return out                       # a refused key: do not send more requests to learn it again
 
     facts.sh_rules = cfg.rule_count
-    networks: Counter = Counter()
+    results: list[models.ShodanFramework] = []
     for fw in cfg.frameworks:
-        total, complete, per_asn = 0, True, Counter()
+        res = models.ShodanFramework(fw.slug)
         for rule, query in models.build_queries(fw, day, cfg.window_days):
             label = f"{fw.slug}#{rule.ordinal}"
-            r = shodan.count(query, models.FACETS)
-            c = models.parse_count(r.body, r.error)
-            if c.error is not None:
-                c.error = db.scrub(redact(c.error))      # Shodan's own error text goes to a public log
-            _store(conn, run_id, db.SHODAN, f"count:{label}", day, r, record_count=c.total, error=c.error)
-            if c.error is not None:
-                facts.sh_rule_errors[label] = c.error
-                complete = False
+            ips, total, err = resolve(shodan, conn, run_id, facts, day, label, query)
+            hp, _, hp_err = (None, None, None) if err else resolve(
+                shodan, conn, run_id, facts, day, f"{label}:honeypot", f"{query} {models.HONEYPOT}")
+            if err or hp_err:
+                facts.sh_rule_errors[label] = err or hp_err
+                res.complete = False
                 continue
             if rule.anchor:
-                facts.sh_anchor_totals[label] = c.total
-            if c.total and (c.asn_truncated or sum(c.asn.values()) < 0.8 * c.total):
-                facts.sh_facet_short.append(label)
-            total += c.total
-            per_asn.update(c.asn)
-        if complete:
-            facts.sh_totals[fw.slug] = total
-            for asn, n in per_asn.items():
-                networks[(fw.slug, asn, "")] += n
-        else:
+                facts.sh_anchor_totals[label] = total
+            res.services.update(ips)
+            res.honeypot |= set(hp)
+        results.append(res)
+        if not res.complete:
             facts.sh_incomplete.append(fw.slug)
+    facts.sh_frameworks = results
+    facts.decoys = models.find_decoys(results, cfg.max_services_per_ip)
+    facts.decoys_known = True
+
+    # ---- the network of every address Shodan named (RouteViews prefix-to-AS)
+    addresses = {ip for f in results if f.complete for ip in f.services}
+    asn_of = lookup_routing(routing, conn, run_id, facts, day, addresses) if routing and addresses else {}
+
+    fw_values, networks = models.shodan_counts(results, facts.decoys, asn_of)
+    facts.sh_totals = {slug: v for (slug, m), v in fw_values.items() if m == "services_7d"}
+    facts.sh_addresses = {slug: v for (slug, m), v in fw_values.items() if m == "addresses_7d"}
+    kept = {ip for f in results if f.complete for ip in f.services if ip not in facts.decoys}
+    facts.sh_unplaced = sum(1 for ip in kept if not asn_of.get(ip))
+    facts.sh_placed_of = len(kept)
+    facts.sh_decoy_services = {f.slug: sum(n for ip, n in f.services.items() if ip in facts.decoys)
+                               for f in results if f.complete}
     out.update({"requests": shodan.http.requests, "services": dict(sorted(facts.sh_totals.items(), key=lambda kv: -kv[1])),
-                "left_out": sorted(facts.sh_incomplete)})
+                "addresses": dict(sorted(facts.sh_addresses.items(), key=lambda kv: -kv[1])),
+                "decoy_addresses": len(facts.decoys),
+                "decoys_by_reason": dict(Counter(facts.decoys.values())),
+                "decoy_services": {k: v for k, v in facts.sh_decoy_services.items() if v},
+                "split_requests": facts.sh_split_requests, "left_out": sorted(facts.sh_incomplete)})
     if conn:
         out["previous"] = db.previous_services(conn, day)
 
@@ -419,17 +511,57 @@ def collect_shodan(shodan: Shodan, cfg: models.Config, conn, run_id, facts: Fact
         log.warning("shodan: not stored, failed %s", ", ".join(failed))
         out["not_stored_because"] = failed
         return out
-    fw_values = {(slug, "services_7d"): n for slug, n in facts.sh_totals.items()}
-    computed = len(fw_values) + len(networks)
+    hosts = [(f.slug, ip, n, asn_of.get(ip, 0), facts.decoys.get(ip))
+             for f in results if f.complete for ip, n in sorted(f.services.items())]
+    computed = len(fw_values) + len(networks) + len(hosts)
     facts.computed_rows += computed
     if conn:
         facts.stored_rows += db.replace_day(conn, run_id, db.SHODAN, day, day, framework_values=fw_values,
-                                            network_values=dict(networks))
+                                            network_values=networks)
+        facts.stored_rows += db.upsert_hosts(conn, run_id, db.SHODAN, day, hosts)
     else:
         facts.stored_rows += computed
     out["stored_day"] = str(day)
-    log.info("shodan: %s services across %s frameworks for %s", sum(facts.sh_totals.values()), len(facts.sh_totals), day)
+    facts.host_sets[db.SHODAN] = models.shodan_host_set(results)
+    log.info("shodan: %s services on %s addresses across %s frameworks for %s; %s decoy addresses left out",
+             sum(facts.sh_totals.values()), fw_values.get(("*", "addresses_7d"), 0), len(facts.sh_totals), day,
+             len(facts.decoys))
     return out
+
+
+def lookup_routing(http: Http, conn, run_id, facts: Facts, day: date, addresses: set) -> dict[str, int]:
+    """The origin network of each address, from CAIDA's newest RouteViews prefix-to-AS file. The
+    file is public and archived by CAIDA by date, so it is recorded and not kept."""
+    r = http.get(models.PFX2AS_LOG)
+    _store(conn, run_id, db.SHODAN, "pfx2as:log", day, r, error=r.error, keep_body=False, not_kept_as="registry_file")
+    url = models.latest_pfx2as(r.body.decode(errors="replace")) if r.error is None and r.body else None
+    if url is None:
+        facts.routing_error = r.error or "the creation log names no file"
+        return {}
+    f = http.get(url)
+    _store(conn, run_id, db.SHODAN, "pfx2as", day, f, error=f.error, keep_body=False, not_kept_as="registry_file")
+    if f.error is not None or not f.body:
+        facts.routing_error = f.error or "empty file"
+        return {}
+    try:
+        return models.origin_asns(f.body, addresses)
+    except (OSError, EOFError, ValueError) as exc:
+        facts.routing_error = f"{type(exc).__name__}: not a readable pfx2as file"
+        return {}
+
+
+def store_combined(conn, run_id, facts: Facts) -> dict:
+    """Every source de-duplicated by address, filed under the run's date."""
+    values = models.combined_counts(facts.host_sets, facts.decoys)
+    facts.computed_rows += len(values)
+    if conn:
+        facts.stored_rows += db.replace_day(conn, run_id, db.COMBINED, facts.today, facts.today,
+                                            framework_values=values, network_values={})
+    else:
+        facts.stored_rows += len(values)
+    log.info("combined: %s distinct addresses across both sources", values.get(("*", "addresses_7d"), 0))
+    return {"stored_day": str(facts.today), "addresses": values.get(("*", "addresses_7d"), 0),
+            "frameworks": {slug: v for (slug, _), v in sorted(values.items(), key=lambda kv: -kv[1]) if slug != "*"}}
 
 
 def _write(path, report) -> None:
