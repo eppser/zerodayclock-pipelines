@@ -68,6 +68,8 @@ class Facts:
     #: source -> its stored addresses and their frameworks, for the combined count
     host_sets: dict[str, dict[str, set]] = field(default_factory=dict)
     oa_decoys: int = 0
+    oa_probable_only: int = 0                                     # addresses with no confirmed framework
+    oa_day_in_progress: bool = False                              # ref_day is today: not stored (v3)
     # ---- both
     computed_rows: int = 0
     stored_rows: int = 0
@@ -356,11 +358,27 @@ COMMON_CHECKS = (check_persisted, check_bodies_kept, check_storage, check_decoys
 REPORT_CHECKS = (check_no_secret_in_report, check_no_address_in_report)
 
 
+def check_oa_day_complete(f: Facts) -> EvalResult:
+    """Method v3 stores a day only once the source has finished collecting it. A run that reads
+    a day still in progress (a daytime dispatch) stores nothing from offensive.agency, says so,
+    and is not a failure: the scheduled run stores that day complete the next morning. If the
+    source ever starts its day before the scheduled run, `oa_fresh` turns red within days."""
+    st = f.oa_status_before
+    return EvalResult("oa_day_complete", INFO, True,
+                      f"offensive.agency is still collecting {st.ref_day if st else 'today'}: not stored this run"
+                      if f.oa_day_in_progress else "offensive.agency's day is complete",
+                      {"in_progress": f.oa_day_in_progress})
+
+
+
+
 def evaluate(f: Facts, *, sources: tuple[str, ...] = ("offensive_agency", "shodan"),
              persisted: bool = True) -> list[EvalResult]:
     checks = []
     if "offensive_agency" in sources:
-        checks += OA_CHECKS
+        checks += [check_oa_day_complete]
+        # a day in progress fetches no host data, so only the checks on reaching the source apply
+        checks += [check_oa_reachable, check_oa_fresh] if f.oa_day_in_progress else OA_CHECKS
     if "shodan" in sources:
         checks += SHODAN_CHECKS
     if persisted:

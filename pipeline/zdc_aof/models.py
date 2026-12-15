@@ -305,7 +305,9 @@ HostSet = dict[str, set]
 
 
 def oa_host_set(agg: "HostAggregate") -> HostSet:
-    return {ip: set(h.frameworks) for ip, h in agg.hosts.items()}
+    """offensive.agency's CONFIRMED frameworks per address (method v3): the union counts what the
+    chart counts. An address with no confirmed framework is not in the set."""
+    return {ip: set(h.confirmed) for ip, h in agg.hosts.items() if h.confirmed}
 
 
 def shodan_host_set(frameworks: list[ShodanFramework]) -> HostSet:
@@ -485,6 +487,10 @@ class OAHost:
     frameworks: set = field(default_factory=set)
     asn: int = 0
     cc: str = ""
+    #: the frameworks offensive.agency CONFIRMED on this address (method v3 counts these only);
+    #: the rest of `frameworks` are probable: one weak signal, or a label inferred from another
+    #: framework on the host.
+    confirmed: set = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -531,7 +537,11 @@ def aggregate_hosts(agg: HostAggregate, data) -> HostAggregate:
             agg.duplicates += 1
         for a in agents:
             slug = a.get("slug") if isinstance(a, dict) else None
-            if not isinstance(slug, str) or not SLUG.match(slug) or slug in known.frameworks:
+            if not isinstance(slug, str) or not SLUG.match(slug):
+                continue
+            if a.get("level") == "confirmed":
+                known.confirmed.add(slug)       # confirmed by any record of the address is confirmed
+            if slug in known.frameworks:
                 continue
             known.frameworks.add(slug)
             agg.by_network[(slug, known.asn, known.cc)] += 1
@@ -541,15 +551,19 @@ def aggregate_hosts(agg: HostAggregate, data) -> HostAggregate:
     return agg
 
 
-def oa_counts(agg: HostAggregate, decoys: dict[str, str]) -> tuple[Counter, int, Counter]:
-    """(addresses per framework, distinct addresses, per (framework, asn, cc)) without decoys."""
+def oa_counts(agg: HostAggregate, decoys: dict[str, str], *,
+              confirmed_only: bool = False) -> tuple[Counter, int, Counter]:
+    """(addresses per framework, distinct addresses, per (framework, asn, cc)) without decoys.
+    `confirmed_only` counts only the frameworks the source confirmed on each address, and an
+    address with none is not counted at all: what the chart draws from method v3."""
     active, by_network, total = Counter(), Counter(), 0
     for ip, h in agg.hosts.items():
-        if ip in decoys:
+        slugs = h.confirmed if confirmed_only else h.frameworks
+        if ip in decoys or not slugs:
             continue
         total += 1
         by_network[("*", h.asn, h.cc)] += 1
-        for slug in h.frameworks:
+        for slug in slugs:
             active[slug] += 1
             by_network[(slug, h.asn, h.cc)] += 1
     return active, total, by_network

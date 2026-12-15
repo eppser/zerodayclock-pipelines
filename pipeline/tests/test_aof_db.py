@@ -249,9 +249,14 @@ def test_a_run_stores_both_sources_each_under_its_own_day(conn):
     assert go() == 0
     assert fw(conn, "offensive_agency", "active_7d_addresses") == {
         (str(D), "artex"): 4, (str(D), "pentagi"): 2, (str(D), "*"): 5}          # 5 addresses, one runs two frameworks
+    # method v3: what the chart draws. The HK address is ARTEX on a probable detection only.
+    assert fw(conn, "offensive_agency", "confirmed_7d_addresses") == {
+        (str(D), "artex"): 3, (str(D), "pentagi"): 2, (str(D), "*"): 4}
     assert fw(conn, "shodan", "services_7d") == {(str(TODAY), "artex"): 35, (str(TODAY), "pentagi"): 8}
     nets = {(s, f, a, cc): v for s, f, a, cc, v in q(conn, "select source_id, framework, asn, cc, value from aof_derived.network_day")}
-    assert nets[("offensive_agency", "artex", 64500, "US")] == 2 and nets[("offensive_agency", "artex", 64500, "HK")] == 1
+    # the per-network rows hold the confirmed counts: the probable-only HK address is in none of them
+    assert nets[("offensive_agency", "artex", 64500, "US")] == 2 and ("offensive_agency", "artex", 64500, "HK") not in nets
+    assert ("offensive_agency", "*", 64500, "HK") not in nets
     assert nets[("offensive_agency", "*", 64500, "US")] == 2                       # not 3: distinct addresses
     assert nets[("offensive_agency", "artex", 0, "")] == 1                         # no network given: kept, as asn 0
     assert nets[("shodan", "artex", 64500, "")] == 25 and nets[("shodan", "artex", 64502, "")] == 10
@@ -259,10 +264,32 @@ def test_a_run_stores_both_sources_each_under_its_own_day(conn):
     assert ok and err is None and notes["config_sha256"] == CFG.sha256 and notes["days"] == {"offensive_agency": str(D), "shodan": str(TODAY)}
     # every service of the fake is on an address of its own: addresses = services here
     assert fw(conn, "shodan", "addresses_7d") == {(str(TODAY), "artex"): 35, (str(TODAY), "pentagi"): 8, (str(TODAY), "*"): 43}
-    # both, de-duplicated by address, under the run's date; the fixtures share no address
-    assert fw(conn, "combined", "addresses_7d") == {(str(TODAY), "artex"): 39, (str(TODAY), "pentagi"): 10, (str(TODAY), "*"): 48}
+    # both, de-duplicated by address, under the run's date; the fixtures share no address. The union
+    # takes offensive.agency's confirmed detections only (v3): 4 of its 5 addresses.
+    assert fw(conn, "combined", "addresses_7d") == {(str(TODAY), "artex"): 38, (str(TODAY), "pentagi"): 10, (str(TODAY), "*"): 47}
     assert q(conn, f"select source_id, count(*), count(*) filter (where decoy is not null) from {PRIVATE} group by 1 order by 1") == [
         ("offensive_agency", 6, 0), ("shodan", 43, 0)]          # one row per (framework, address): host 2 runs two
+    # every listed detection is kept, labelled; Shodan states no level
+    assert q(conn, f"select source_id, level, count(*) from {PRIVATE} group by 1, 2 order by 1, 2") == [
+        ("offensive_agency", "confirmed", 5), ("offensive_agency", "probable", 1), ("shodan", None, 43)]
+
+
+def test_a_day_the_source_is_still_collecting_is_not_stored_and_the_run_is_not_a_failure(conn, tmp_path):
+    """Method v3. A daytime run reads offensive.agency's day while it is still being collected: a
+    run at 10:32 UTC on 2026-12-14 stored 6,653 and the next morning's run 7,196 for the same day.
+    Nothing from the source is stored, so neither is the union; Shodan is stored as usual."""
+    assert go(oa=FakeOA(day=TODAY), report=tmp_path / "r.json") == 0
+    report = json.loads((tmp_path / "r.json").read_text())
+    assert fw(conn, "offensive_agency", "active_7d_addresses") == {}
+    assert fw(conn, "offensive_agency", "confirmed_7d_addresses") == {}
+    assert q(conn, f"select count(*) from {PRIVATE} where source_id = 'offensive_agency'") == [(0,)]
+    assert fw(conn, "shodan", "services_7d") == {(str(TODAY), "artex"): 35, (str(TODAY), "pentagi"): 8}
+    assert fw(conn, "combined", "addresses_7d") == {}
+    assert report["offensive_agency"]["not_stored_because"] == ["day_in_progress"]
+    assert "not_stored_because" in report["combined"]
+    evals_ = {e["name"]: e for e in report["checks"]}
+    assert evals_["oa_day_complete"]["in_progress"] is True
+    assert "oa_hosts_complete" not in evals_            # no host data is read for a day in progress
 
 
 def test_an_address_counts_once_per_framework_and_once_overall_across_both_sources(conn):
@@ -275,7 +302,8 @@ def test_an_address_counts_once_per_framework_and_once_overall_across_both_sourc
     assert go(shodan=sh) == 0
     assert fw(conn, "shodan", "services_7d")[(str(TODAY), "artex")] == 38          # every service still counted
     assert fw(conn, "shodan", "addresses_7d") == {(str(TODAY), "artex"): 36, (str(TODAY), "pentagi"): 9, (str(TODAY), "*"): 44}
-    assert fw(conn, "combined", "addresses_7d") == {(str(TODAY), "artex"): 39, (str(TODAY), "pentagi"): 10, (str(TODAY), "*"): 48}
+    # offensive.agency's 4 confirmed addresses + Shodan's 43 + the shared one, which both already hold
+    assert fw(conn, "combined", "addresses_7d") == {(str(TODAY), "artex"): 38, (str(TODAY), "pentagi"): 10, (str(TODAY), "*"): 47}
     assert q(conn, f"select framework, services from {PRIVATE} where source_id = 'shodan' and ip = %s::inet order by 1", shared) == [
         ("artex", 3), ("pentagi", 1)]
 
@@ -601,9 +629,12 @@ def test_the_document_is_null_before_any_run(conn):
 def test_the_document_carries_per_network_aggregates_from_both_sources(conn):
     go()
     d = doc(conn)
-    assert (d["day"], d["shodan_day"], d["total"], d["unplaced"]) == (str(D), str(TODAY), 5, 1)
+    # method v3: the confirmed count is drawn, the every-level count travels beside it
+    assert (d["day"], d["shodan_day"], d["total"], d["total_all"], d["unplaced"]) == (str(D), str(TODAY), 4, 5, 1)
+    assert d["oa_metric"] == "confirmed_7d_addresses"
     assert d["method"]["version"] == db.METHOD_VERSION and d["censored_at"] == str(D)
-    assert [(f["slug"], f["oa"], f["shodan"], f["rules"]) for f in d["frameworks"]] == [("artex", 4, 35, 2), ("pentagi", 2, 8, 1)]
+    assert [(f["slug"], f["oa"], f["oa_all"], f["shodan"], f["rules"]) for f in d["frameworks"]] == [
+        ("artex", 3, 4, 35, 2), ("pentagi", 2, 2, 8, 1)]
     assert {s["id"]: (s["unit"], s["attribution"]) for s in d["sources"]} == {
         "offensive_agency": ("addresses", "offensive.agency, data by ONYPHE"), "shodan": ("services", "Shodan"),
         "rir": ("registrations", "RIRs"), "combined": ("addresses", "offensive.agency, data by ONYPHE; Shodan")}
@@ -611,7 +642,8 @@ def test_the_document_carries_per_network_aggregates_from_both_sources(conn):
     assert set(nodes) == {64500, 64501, 64502}                                   # asn 0 is counted in `unplaced`, not drawn
     a = nodes[64500]
     assert (a["n"], a["t"], a["cc"]) == ("Named Network Ltd", "Hosting & VPS", "US")   # the atlas reference data names it
-    assert (a["all"], a["f"], a["sh"]) == (3, {"artex": 3, "pentagi": 1}, {"artex": 25})   # US + HK summed; `all` is distinct
+    # the HK address is probable only, so it is in no confirmed per-network row; `all` is distinct
+    assert (a["all"], a["f"], a["sh"]) == (2, {"artex": 2, "pentagi": 1}, {"artex": 25})
     b = nodes[64501]
     assert (b["n"], b["t"], b["cc"], b["f"], b["sh"]) == ("Second Net", "Other", "DE", {"pentagi": 1}, {"pentagi": 8})
     assert nodes[64502]["all"] is None and nodes[64502]["f"] == {} and nodes[64502]["sh"] == {"artex": 10}   # Shodan only

@@ -270,6 +270,15 @@ def collect_offensive_agency(oa: OffensiveAgency, cfg: models.Config, conn, run_
     day = st.ref_day
     out["day"] = str(day)
     log.info("offensive.agency: data to %s", day)
+    # A day the source is still collecting is not stored (method v3): a run at 10:32 UTC on
+    # 2026-12-14 stored 6,653 for that day and the next morning's run replaced it with 7,196. A
+    # published figure must not move under a reader. The scheduled run (03:10 UTC) reads the day
+    # before, which is complete; a daytime run leaves offensive.agency (and so the union) alone.
+    if day >= facts.today:
+        facts.oa_day_in_progress = True
+        out["not_stored_because"] = ["day_in_progress"]
+        log.info("offensive.agency: %s is still being collected; not stored", day)
+        return out
 
     # ---- 2. frameworks and their detection rules
     env = fetch("agents", "agents", day)
@@ -330,12 +339,18 @@ def collect_offensive_agency(oa: OffensiveAgency, cfg: models.Config, conn, run_
         out["registry"] = {"files": facts.rir_files, "networks": facts.networks_named,
                            "registered": facts.networks_registered}
 
-    active, total, by_network = models.oa_counts(agg, facts.decoys)
+    # Both ways (method v3): every level as the source states it, and the confirmed detections
+    # the chart draws. The per-network rows hold the confirmed counts.
+    active, total, _ = models.oa_counts(agg, facts.decoys)
+    confirmed, total_confirmed, by_network = models.oa_counts(agg, facts.decoys, confirmed_only=True)
     facts.oa_decoys = sum(1 for ip in agg.hosts if ip in facts.decoys)
+    facts.oa_probable_only = sum(1 for ip, h in agg.hosts.items() if ip not in facts.decoys and not h.confirmed)
     out.update({"requests": facts.oa_requests, "records": agg.records, "addresses": len(agg.hosts),
                 "duplicate_records": agg.duplicates, "decoys_removed": facts.oa_decoys,
                 "decoys_known": facts.decoys_known,
-                "active": {k: v for k, v in sorted(active.items(), key=lambda kv: -kv[1])}})
+                "confirmed_addresses": total_confirmed, "probable_only_addresses": facts.oa_probable_only,
+                "active": {k: v for k, v in sorted(active.items(), key=lambda kv: -kv[1])},
+                "confirmed": {k: v for k, v in sorted(confirmed.items(), key=lambda kv: -kv[1])}})
 
     # ---- 7. derived rows, only from a source that passed its checks
     failed = [r.name for r in (c(facts) for c in evals.OA_CHECKS) if r.blocking]
@@ -345,10 +360,12 @@ def collect_offensive_agency(oa: OffensiveAgency, cfg: models.Config, conn, run_
         return out
     # A tracked framework with no address today is a measured zero, and gets a row saying so:
     # without it the framework would vanish from the day and read as "not listed".
-    fw_values = {(slug, "active_7d_addresses"): active.get(slug, 0)
-                 for slug in {*facts.oa_tracked, *agg.active}}
+    slugs = {*facts.oa_tracked, *agg.active}
+    fw_values = {(slug, "active_7d_addresses"): active.get(slug, 0) for slug in slugs}
+    fw_values.update({(slug, "confirmed_7d_addresses"): confirmed.get(slug, 0) for slug in slugs})
     fw_values[("*", "active_7d_addresses")] = total
-    hosts = [(slug, ip, None, h.asn, facts.decoys.get(ip))
+    fw_values[("*", "confirmed_7d_addresses")] = total_confirmed
+    hosts = [(slug, ip, None, h.asn, facts.decoys.get(ip), "confirmed" if slug in h.confirmed else "probable")
              for ip, h in agg.hosts.items() for slug in sorted(h.frameworks)]
     computed = len(fw_values) + len(by_network) + len(hosts)
     facts.computed_rows += computed
@@ -368,8 +385,8 @@ def collect_offensive_agency(oa: OffensiveAgency, cfg: models.Config, conn, run_
         facts.stored_rows += computed
     out["stored_day"] = str(day)
     facts.host_sets[db.OA] = models.oa_host_set(agg)
-    log.info("offensive.agency: %s addresses (%s decoys left out) across %s frameworks for %s",
-             total, facts.oa_decoys, len(active), day)
+    log.info("offensive.agency: %s confirmed addresses, %s at every level (%s decoys left out) for %s",
+             total_confirmed, total, facts.oa_decoys, day)
     return out
 
 
@@ -511,7 +528,7 @@ def collect_shodan(shodan: Shodan, cfg: models.Config, conn, run_id, facts: Fact
         log.warning("shodan: not stored, failed %s", ", ".join(failed))
         out["not_stored_because"] = failed
         return out
-    hosts = [(f.slug, ip, n, asn_of.get(ip, 0), facts.decoys.get(ip))
+    hosts = [(f.slug, ip, n, asn_of.get(ip, 0), facts.decoys.get(ip), None)
              for f in results if f.complete for ip, n in sorted(f.services.items())]
     computed = len(fw_values) + len(networks) + len(hosts)
     facts.computed_rows += computed
