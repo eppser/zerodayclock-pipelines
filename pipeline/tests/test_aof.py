@@ -186,8 +186,12 @@ def test_shodan_counts_services_and_addresses_without_decoys_and_skip_incomplete
 
 def test_combined_is_the_union_per_framework_and_each_address_once_overall():
     agg = models.aggregate_hosts(models.HostAggregate(), [
-        {"ip": ip(2), "agents": [{"slug": "artex"}]}, {"ip": ip(4), "agents": [{"slug": "artex"}, {"slug": "pentagi"}]},
-        {"ip": ip(1), "agents": [{"slug": "artex"}]}])
+        {"ip": ip(2), "agents": [{"slug": "artex", "level": "confirmed"}]},
+        {"ip": ip(4), "agents": [{"slug": "artex", "level": "confirmed"}, {"slug": "pentagi", "level": "confirmed"}]},
+        {"ip": ip(1), "agents": [{"slug": "artex", "level": "confirmed"}]},
+        # probable only (method v3): never in the union, whatever it is labelled
+        {"ip": ip(8), "agents": [{"slug": "hexstrike", "level": "probable"}]},
+        {"ip": ip(2), "agents": [{"slug": "viper", "level": "probable"}]}])
     fws = [_fw("artex", {ip(1): 9, ip(2): 1, ip(3): 1}), _fw("pentagi", {ip(5): 1}), _fw("cairn", {ip(6): 1}, complete=False)]
     sets = {"offensive_agency": models.oa_host_set(agg), "shodan": models.shodan_host_set(fws)}
     out = models.combined_counts(sets, {ip(1): "too_many_services"})
@@ -258,6 +262,31 @@ def test_hosts_are_counted_per_framework_and_network():
     assert agg.confirmed == {"artex": 2, "pentagi": 1}
     assert agg.orgs == {54600: "PEG TECH INC"}
     assert set(agg.hosts) == {ip(1), ip(2), ip(3)} and agg.hosts[ip(2)].frameworks == {"artex", "pentagi"}
+
+
+def test_confirmed_only_counts_drop_probable_labels_and_addresses_with_none_confirmed():
+    """Method v3: the chart counts what the source confirmed. ip 2's ARTEX is probable, so it counts
+    for PentAGI only; an address confirmed for nothing is not counted at all."""
+    hosts = HOSTS + [{"ip": ip(4), "agents": [{"slug": "hexstrike", "level": "probable"}],
+                      "network": {"asn": "AS64500", "country": "HK"}}]
+    agg = models.aggregate_hosts(models.HostAggregate(), hosts)
+    every, total, _ = models.oa_counts(agg, {})
+    assert (every, total) == ({"artex": 3, "pentagi": 1, "hexstrike": 1}, 4)
+    conf, total_conf, by_net = models.oa_counts(agg, {}, confirmed_only=True)
+    assert (conf, total_conf) == ({"artex": 2, "pentagi": 1}, 3)
+    assert by_net == {("*", 54600, "US"): 2, ("artex", 54600, "US"): 1, ("pentagi", 54600, "US"): 1,
+                      ("*", 0, ""): 1, ("artex", 0, ""): 1}
+    # a decoy is left out of the confirmed count as well
+    assert models.oa_counts(agg, {ip(1): "shodan_honeypot_tag"}, confirmed_only=True)[1] == 2
+    assert models.oa_host_set(agg) == {ip(1): {"artex"}, ip(2): {"pentagi"}, ip(3): {"artex"}}
+
+
+def test_a_framework_confirmed_by_any_record_of_an_address_is_confirmed():
+    agg = models.aggregate_hosts(models.HostAggregate(), [
+        {"ip": ip(1), "agents": [{"slug": "artex", "level": "probable"}]},
+        {"ip": ip(1), "agents": [{"slug": "artex", "level": "confirmed"}]}])
+    assert agg.hosts[ip(1)].confirmed == {"artex"}
+    assert models.oa_counts(agg, {}, confirmed_only=True)[:2] == ({"artex": 1}, 1)
 
 
 def test_an_address_listed_twice_is_one_address_and_its_frameworks_merge():

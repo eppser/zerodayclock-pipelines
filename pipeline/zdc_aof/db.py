@@ -22,7 +22,7 @@ from datetime import date, timedelta
 from .client import Response
 from .models import Agent, Fingerprint
 
-METHOD_VERSION = "v2"
+METHOD_VERSION = "v3"
 NETWORK_DAY_RETENTION_DAYS = 90
 HOST_RETENTION_DAYS = 90
 OA, SHODAN, RIR, COMBINED = "offensive_agency", "shodan", "rir", "combined"
@@ -275,9 +275,9 @@ def upsert_timeline(conn, run_id, rows: list[tuple[date, str, int]], censored_at
 
 
 def upsert_hosts(conn, run_id, source_id: str, day: date,
-                 rows: list[tuple[str, str, int | None, int, str | None]]) -> int:
+                 rows: list[tuple[str, str, int | None, int, str | None, str | None]]) -> int:
     """One row per (source, framework, address): (framework, address, services or None, asn,
-    decoy reason or None). A row already held is moved to `day`; `days_seen` counts the distinct
+    decoy reason or None, offensive.agency's level or None). A row already held is moved to `day`; `days_seen` counts the distinct
     days it was seen on. Re-running a day revises it without counting the day twice. Returns the
     rows this run wrote for the source, which `persisted` compares with `rows`."""
     if not rows:
@@ -285,8 +285,8 @@ def upsert_hosts(conn, run_id, source_id: str, day: date,
     with conn.cursor() as cur:
         cur.executemany(
             """insert into aof_private.hosts as h
-                   (source_id, framework, ip, first_seen, last_seen, days_seen, services, asn, decoy, run_id)
-               values (%s, %s, %s::inet, %s, %s, 1, %s, %s, %s, %s)
+                   (source_id, framework, ip, first_seen, last_seen, days_seen, services, asn, decoy, level, run_id)
+               values (%s, %s, %s::inet, %s, %s, 1, %s, %s, %s, %s, %s)
                on conflict (source_id, framework, ip) do update set
                    first_seen = least(h.first_seen, excluded.first_seen),
                    days_seen = h.days_seen + case when excluded.last_seen > h.last_seen then 1 else 0 end,
@@ -295,9 +295,10 @@ def upsert_hosts(conn, run_id, source_id: str, day: date,
                    services = case when excluded.last_seen >= h.last_seen then excluded.services else h.services end,
                    asn = case when excluded.last_seen >= h.last_seen then excluded.asn else h.asn end,
                    decoy = case when excluded.last_seen >= h.last_seen then excluded.decoy else h.decoy end,
+                   level = case when excluded.last_seen >= h.last_seen then excluded.level else h.level end,
                    run_id = excluded.run_id""",
-            [(source_id, fw, ip, day, day, services, asn, decoy, run_id)
-             for fw, ip, services, asn, decoy in rows])
+            [(source_id, fw, ip, day, day, services, asn, decoy, level, run_id)
+             for fw, ip, services, asn, decoy, level in rows])
         cur.execute("select count(*) from aof_private.hosts where source_id = %s and run_id = %s", (source_id, run_id))
         return cur.fetchone()[0]
 
