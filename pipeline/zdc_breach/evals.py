@@ -5,6 +5,8 @@ Each exists because of a way this pipeline could be wrong and still look green.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from zdc_crowdsec.evals import ERROR, INFO, WARN, EvalResult
 
 from . import grounding
@@ -39,6 +41,48 @@ def regulators_not_silently_empty(report) -> EvalResult:
     return EvalResult("regulators_not_silently_empty", ERROR, not bad,
                       "every regulator list fetched parsed to rows" if not bad
                       else f"parsed to zero rows: {', '.join(bad)}", {"empty": bad})
+
+
+HHS_ARCHIVE_STALE_H = 48
+
+
+def hhs_archive_collected(report) -> EvalResult:
+    """HHS publishes two lists and the closed-case Archive is 90% of the filings. Until 2026-12 only
+    the open list was read, nothing failed, and the regulator series lost every closed case.
+    A run that read the open list but not a sane archive (sources_reg.hhs_archive_sane) is a WARN while
+    the last sane archive is younger than HHS_ARCHIVE_STALE_H (a portal hiccup; the next hourly run
+    retries), and an ERROR after that or if none was ever read."""
+    hhs = report["sources"].get("hhs_ocr")
+    if not hhs or not hhs.get("ok") or hhs.get("dry_run"):
+        return EvalResult("hhs_archive_collected", INFO, True, "HHS not read this run", {})
+    arch = hhs.get("archive") or {}
+    if not arch.get("ok"):
+        last = arch.get("last_ok_at")
+        age_h = ((datetime.now(timezone.utc) - datetime.fromisoformat(last)).total_seconds() / 3600) if last else None
+        sev = WARN if age_h is not None and age_h < HHS_ARCHIVE_STALE_H else ERROR
+        since = f"last read {age_h:.0f} h ago" if age_h is not None else "never read"
+        return EvalResult("hhs_archive_collected", sev, False,
+                          f"HHS archive not collected ({since}): {arch.get('error') or 'not attempted'}", arch)
+    return EvalResult("hhs_archive_collected", INFO, True,
+                      f"HHS open {hhs.get('open', {}).get('parsed', 0)} + archive {arch.get('parsed', 0)} rows; "
+                      f"{hhs.get('deferred', 0)} deferred to the next run", arch)
+
+
+def regulator_records_linked(cur) -> EvalResult:
+    """Every stored regulator record reaches an incident (raw -> core reconciliation). A record stored
+    and never applied would be held and never counted, with nothing else noticing. WA's site notices
+    ('site:' ids) attach as claims to the dataset row's incident and are not incidents themselves."""
+    cur.execute("""select r.source_id, count(distinct r.source_record_id)
+                     from breach_raw.source_records r
+                    where r.source_id in ('hhs_ocr', 'ca_ag', 'de_ag', 'wa_ag', 'sec_8k')
+                      and r.source_record_id not like 'site:%'
+                      and not exists (select 1 from breach_core.incident_sources s
+                                       where s.source_id = r.source_id and s.source_record_id = r.source_record_id)
+                    group by 1 order by 1""")
+    bad = dict(cur.fetchall())
+    return EvalResult("regulator_records_linked", ERROR, not bad,
+                      "every stored regulator record is linked to an incident" if not bad
+                      else "stored but not linked: " + ", ".join(f"{k} {v}" for k, v in bad.items()), bad)
 
 
 def wa_site_harvested(report) -> EvalResult:
@@ -343,7 +387,7 @@ def censoring(cur) -> EvalResult:
 def run_all(cur, ctx) -> list[EvalResult]:
     r = ctx.report
     return [sources_answered(r), leak_not_silently_empty(r), regulators_not_silently_empty(r),
-            wa_site_harvested(r), records_parse(r), quote_offsets_valid(ctx.new_quotes), budget(r),
+            wa_site_harvested(r), hhs_archive_collected(r), regulator_records_linked(cur), records_parse(r), quote_offsets_valid(ctx.new_quotes), budget(r),
             public_rows_have_status(cur), victims_list_current(cur), linked_list_current(cur), linkage_clusters_valid(cur),
             cve_links_current(cur), cve_links_one_view(cur), cve_links_have_evidence(cur),
             no_machine_link_public_ungated(cur), cve_links_no_pii(cur), cve_links_held(cur),

@@ -77,7 +77,7 @@ jobs:
       - name: Install
         run: pip install --only-binary ':all:' --require-hashes -r requirements-ci.txt
       - name: Unit tests
-        run: python -m pytest -q tests/test_breach.py
+        run: python -m pytest -q tests/test_breach.py tests/test_breach_hhs_archive.py
 
   ingest:
     needs: test

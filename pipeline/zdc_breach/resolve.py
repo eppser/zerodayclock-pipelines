@@ -58,6 +58,22 @@ FILING_LAG = timedelta(days=270)
 # An alias shorter than this is not used to find an organisation: "NTT" or "AGC" alone names
 # too many things to carry a model's romanisation across languages.
 MIN_ALIAS_LEN = 4
+# A name an HHS filer writes beside 'd/b/a' finds an existing organisation only when it is distinctive:
+# at least two words and this many letters, the name of exactly ONE organisation in the table (any
+# country), that organisation in the same country and in health or of unknown sector. "Family Dental
+# Care" names many practices across states; a unique, multi-word, health-sector name is the filer's.
+# Lookup only: the alias is never written to the organisation (alias_norms feeds the victims list's
+# country-blind leak-claim join, where a trading name would attach another company's attacker).
+MIN_DBA_LEN = 10
+# HHS and a state attorney general are told about the same breach on their own clocks. Measured over
+# 1,148 HHS filings whose name matches a CA/WA/DE filer (2026-12-17): 720 within 30 days of it, 848
+# within 90, 921 within 180, 969 within 365. Past 90 days PUBLIC_WINDOW counted the same breach twice.
+# So an HHS filing is a POSSIBLE DUPLICATE (counted once, never merged) of a same-organisation STATE AG
+# incident up to 180 days away - the nearest one. Never of another HHS filing (two OCR cases are two
+# cases) and never of a press or index row (that would take a filing out of the regulator series).
+# Not 365: a hospital filing twice a year is often two breaches.
+HHS_DUP_WINDOW = timedelta(days=180)
+STATE_AG_SOURCES = frozenset({"ca_ag", "wa_ag", "de_ag"})
 
 
 def _alias(name_en: str | None, nn: str, name: str, in_text: bool) -> tuple[str, str, bool] | None:
@@ -405,16 +421,16 @@ class Resolver:
         self.passive, self.ns = passive, id_namespace
         self.writes: list[tuple[str, tuple]] = []
         cur.execute("""select org_id, norm_name, domain, country, sec_cik, alias_norms,
-                              created_by_source in (select source_id from breach_core.private_sources)
+                              created_by_source in (select source_id from breach_core.private_sources), sector
                          from breach_core.organizations
                         order by created_at, org_id""")
         self.by_cik, self.by_domain, self.by_name, self.by_alias = {}, {}, {}, {}
-        self.org_cik, self.org_nn = {}, {}
+        self.org_cik, self.org_nn, self.org_sector, self.name_count = {}, {}, {}, {}
         self.private_orgs: set = set()     # organisations a private source created; a public match takes them over
-        for oid, nn, dom, ctry, cik, aliases, private in cur.fetchall():
+        for oid, nn, dom, ctry, cik, aliases, private, sector in cur.fetchall():
             if private:
                 self.private_orgs.add(oid)
-            self._index_org(oid, nn, dom, ctry, cik)
+            self._index_org(oid, nn, dom, ctry, cik, sector)
             for an in aliases or ():
                 self.by_alias.setdefault((an, ctry or ""), oid)
         cur.execute("""select org_id, incident_id, event_date, first_public_date from breach_core.incidents
@@ -424,13 +440,16 @@ class Resolver:
             self.incidents.setdefault(oid, []).append([iid, ev, pub])
         cur.execute("select source_id, source_record_id, doc_sha256, incident_id from breach_core.incident_sources")
         self.linked = {(s, r, d): i for s, r, d, i in cur.fetchall()}
+        self.inc_sources: dict = {}
+        for (s, _r, _d), i in self.linked.items():
+            self.inc_sources.setdefault(i, set()).add(s)
         cur.execute("select source_id, source_record_id, doc_sha256, incident_id from breach_core.match_overrides")
         self.overrides = {(s, r, d): i for s, r, d, i in cur.fetchall()}
         cur.execute("select incident_id from breach_core.private_only_incidents")
         self.private_only = {r[0] for r in cur.fetchall()}
         self.flags: set = set()
 
-    def _index_org(self, oid, nn, dom, ctry, cik):
+    def _index_org(self, oid, nn, dom, ctry, cik, sector=None):
         if cik:
             self.by_cik.setdefault(cik, oid)
         if dom:
@@ -438,12 +457,25 @@ class Resolver:
         self.by_name.setdefault((nn, ctry or ""), oid)
         self.org_cik[oid] = cik
         self.org_nn[oid] = nn or ""
+        self.org_sector[oid] = sector
+        if nn:
+            self.name_count[nn] = self.name_count.get(nn, 0) + 1
 
     def _new_id(self, kind: str, seed: str | None):
         return uuid.uuid5(self.ns, f"{kind}:{seed}") if self.ns and seed else uuid.uuid4()
 
-    def org(self, *, name, domain=None, cik=None, country=None, sector=None, seed=None, source_id=None):
-        """source_id is passed by a private source only: it is recorded as the creator of a new row."""
+    def org(self, *, name, domain=None, cik=None, country=None, sector=None, seed=None, source_id=None,
+            aliases=()):
+        """source_id is passed by a private source only: it is recorded as the creator of a new row.
+
+        aliases: other names the same filing writes for the organisation ("A LLC d/b/a B"). When the
+        full name, CIK and domain find nothing, an alias that is an existing organisation's name (or
+        match key) in the same country finds it ("alias") - when distinctive (MIN_DBA_LEN). Never written anywhere, never a hard key:
+        "alias" links incidents only as possible duplicates."""
+        if aliases and not self._found(name, domain, cik, country):
+            hit = self._alias_hit(name, aliases, country)
+            if hit is not None:
+                return hit, "alias"
         oid, how = self._org(name=name, domain=domain, cik=cik, country=country, sector=sector, seed=seed,
                              source_id=source_id)
         if not self.passive and oid in self.private_orgs:
@@ -451,6 +483,33 @@ class Resolver:
                                                  sector, cik, oid)))
             self.private_orgs.discard(oid)
         return oid, how
+
+    def _found(self, name, domain, cik, country) -> bool:
+        """Would _org find an existing organisation (by CIK, domain, name or match key)?"""
+        nn, dom = norm_name(name), norm_domain(domain)
+        if (cik and cik in self.by_cik) or (dom and dom in self.by_domain):
+            return True
+        if not nn:
+            return False
+        key = (nn, country or "")
+        return key in self.by_name or (len(nn.replace(" ", "")) >= MIN_ALIAS_LEN and key in self.by_alias)
+
+    def _alias_hit(self, name, aliases, country):
+        full = norm_name(name)
+        for k in dict.fromkeys(norm_name(a) for a in aliases):
+            if k == full or len(k.split()) < 2 or len(k.replace(" ", "")) < MIN_DBA_LEN:
+                continue
+            if self.name_count.get(k, 0) != 1:
+                continue
+            hit = self.by_name.get((k, country or ""))
+            # an organisation only a private source created is taken over by a full-name match only
+            if hit is None or hit in self.private_orgs:
+                continue
+            sec = (self.org_sector.get(hit) or "").lower()
+            if sec and not sec.startswith("health"):
+                continue
+            return hit
+        return None
 
     def _org(self, *, name, domain, cik, country, sector, seed, source_id):
         nn, domain = norm_name(name), norm_domain(domain)
@@ -486,7 +545,7 @@ class Resolver:
                                                                     source_id if self.passive else None)))
         if self.passive:
             self.private_orgs.add(oid)
-        self._index_org(oid, nn, domain, country, cik)
+        self._index_org(oid, nn, domain, country, cik, sector)
         return oid, "new"
 
     def incident(self, *, org_id, org_how, source_id, record_id="", doc="", event_date, public_date):
@@ -494,6 +553,7 @@ class Resolver:
         if key in self.linked:
             return self.linked[key], "source_key"
         method = incident = dup_of = None
+        hhs_near = None                     # (gap, incident) of the nearest state-AG incident in HHS_DUP_WINDOW
         if key in self.overrides and self.overrides[key]:
             incident, method = self.overrides[key], "manual"
         elif key not in self.overrides:
@@ -503,6 +563,13 @@ class Resolver:
                     close, same = abs(ev - event_date) <= EVENT_WINDOW, ev == event_date
                 else:
                     close, same = abs(pub - public_date) <= PUBLIC_WINDOW, False
+                if not close and source_id == "hhs_ocr" and org_how not in ("sec_cik", "domain"):
+                    gap = abs(pub - public_date)
+                    srcs = self.inc_sources.get(inc_id, set())
+                    if gap <= HHS_DUP_WINDOW and srcs & STATE_AG_SOURCES and "hhs_ocr" not in srcs \
+                            and inc_id not in self.private_only and (hhs_near is None or gap < hhs_near[0]):
+                        hhs_near = (gap, inc_id)    # a possible duplicate only, never a merge (HHS_DUP_WINDOW)
+                    continue
                 if not close:
                     continue
                 if org_how in ("sec_cik", "domain"):
@@ -513,6 +580,8 @@ class Resolver:
                     break
                 if self.passive or inc_id not in self.private_only:   # never hide a public row behind an invisible one
                     dup_of = dup_of or inc_id
+        if dup_of is None and incident is None and hhs_near is not None:
+            dup_of = hhs_near[1]
         if dup_of and self.org_nn.get(org_id, "").startswith(CARD_ISSUERS):
             dup_of = None
         if incident is None:
@@ -544,6 +613,7 @@ class Resolver:
                                values (%s,%s,%s,%s,%s) on conflict do nothing""",
                             (incident, source_id, record_id or "", doc or "", method)))
         self.linked[key] = incident
+        self.inc_sources.setdefault(incident, set()).add(source_id)
         return incident, method
 
     def flag(self, incident_id, basis):
