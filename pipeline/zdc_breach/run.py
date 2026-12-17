@@ -81,10 +81,12 @@ class Ctx:
 def due(cur, source_id: str, force: bool) -> bool:
     if force:
         return True
-    cur.execute("select last_success_at from breach_core.source_state where source_id = %s", (source_id,))
+    cur.execute("select last_success_at, watermark from breach_core.source_state where source_id = %s", (source_id,))
     r = cur.fetchone()
     if not r or not r[0]:
         return True
+    if (r[1] or {}).get("due_again"):
+        return True             # a run left work behind (HHS: deferred rows, or the archive failed)
     return datetime.now(timezone.utc) - r[0] >= timedelta(hours=CADENCE_H.get(source_id, 1)) - timedelta(minutes=10)
 
 
@@ -173,8 +175,7 @@ def run_structured(ctx, cur, source_id: str) -> dict:
         f = _fetch(ctx, cur, source_id, sources_reg.HIBP_URL, accept="application/json")
         parse = lambda: sources_reg.parse_hibp(f.json())
     elif source_id == "hhs_ocr":
-        f = fetch_hhs(ctx)
-        parse = lambda: sources_reg.parse_hhs(f.text())
+        return run_hhs(ctx, cur)
     else:
         raise ValueError(source_id)
     if not f.ok:
@@ -291,7 +292,8 @@ def apply_wa_site(cur, changed: set) -> dict:
 
 def apply_disclosure_batched(r: "resolve.Resolver", d: sources_reg.Disclosure):
     country = "US" if d.source_id in US_REGULATORS else None
-    org, how = r.org(name=d.organization, domain=d.domain, cik=d.sec_cik, country=country, sector=d.sector)
+    org, how = r.org(name=d.organization, domain=d.domain, cik=d.sec_cik, country=country, sector=d.sector,
+                     aliases=d.aliases)
     inc, _ = r.incident(org_id=org, org_how=how, source_id=d.source_id, record_id=d.source_record_id,
                         event_date=d.event_date, public_date=d.as_of)
     r.flag(inc, d.basis)
@@ -301,9 +303,72 @@ def apply_disclosure_batched(r: "resolve.Resolver", d: sources_reg.Disclosure):
                 source_record_id=d.source_record_id)
 
 
-def fetch_hhs(ctx) -> http.Fetched:
-    """HHS publishes no CSV URL; the export sits behind a JSF postback. Three requests with a
-    session cookie, the button ids found on the page rather than hard-coded."""
+def run_hhs(ctx, cur) -> dict:
+    """Both HHS lists: 'Under Investigation' (open cases, ~700, about two years) and 'Archive'
+    (closed cases back to 2009, ~7,500). Until 2026-12 only the first was read, so every case OCR
+    closed fell out of our view and the regulator series under-counted every year but the
+    current one (ADR 0006, 'HHS archive').
+
+    One store and one apply for the merged list: a case that moved from open to archive keeps its
+    record id, so it updates its own incident (Resolver.linked) and never makes a second one.
+    The open list is stored even when the archive fails; the failure is reported and the
+    hhs_archive_collected eval turns the run red."""
+    prev = db.watermark(cur, "hhs_ocr")
+    f_open, f_arch = fetch_hhs(ctx)
+    if not f_open.ok:
+        db.record_fetch(cur, ctx.run_id, "hhs_ocr", f_open, None)
+        raise RuntimeError(f_open.error or f"HTTP {f_open.status}")
+    open_items, bad = sources_reg.parse_hhs(f_open.text())
+    fid_open = db.record_fetch(cur, ctx.run_id, "hhs_ocr", f_open, len(open_items) + bad)
+    fid_arch = None
+    archive: dict = {"ok": False}
+    arch_items: list = []
+    if f_arch is None or not f_arch.ok:
+        if f_arch is not None and f_arch.url:
+            db.record_fetch(cur, ctx.run_id, "hhs_ocr", f_arch, None)
+        archive["error"] = (f_arch.error if f_arch is not None else None) or "archive not fetched"
+    else:
+        arch_items, arch_bad = sources_reg.parse_hhs(f_arch.text())
+        fid_arch = db.record_fetch(cur, ctx.run_id, "hhs_ocr", f_arch, len(arch_items) + arch_bad)
+        problem = sources_reg.hhs_archive_sane(arch_items)
+        if problem:
+            archive["error"] = problem
+            arch_items = []
+            cur.execute("update breach_raw.fetches set error = %s where fetch_id = %s", (problem[:200], fid_arch))
+        else:
+            archive = {"ok": True, "parsed": len(arch_items), "malformed": arch_bad}
+            bad += arch_bad
+    items = sources_reg.hhs_merge(open_items, arch_items)
+    # each record points at the export that carried it (the archive's, when it is in both)
+    fetch_of = {d.source_record_id: fid_open for d in open_items}
+    fetch_of.update({d.source_record_id: fid_arch for d in arch_items})
+    counts, changed = db.store_records(cur, "hhs_ocr", [(d.source_record_id, d.record) for d in items],
+                                       fetch_of, limit=ctx.args.max_apply)
+    applied = 0
+    r = resolve.Resolver(cur)
+    for d in items:
+        if d.source_record_id in changed:
+            apply_disclosure_batched(r, d)
+            applied += 1
+    r.flush()
+    # The watermark carries two things across runs: run again next hour while rows are deferred or the
+    # archive failed (CADENCE_H would otherwise wait a day), and when a sane archive was last read, which
+    # hhs_archive_collected grades (WARN for a miss, ERROR past HHS_ARCHIVE_STALE_H).
+    now = datetime.now(timezone.utc).isoformat()
+    archive_ok_at = now if archive["ok"] else prev.get("archive_ok_at")
+    archive["last_ok_at"] = archive_ok_at
+    return {"parsed": len(items), "malformed": bad, **counts, "applied": applied,
+            "open": {"parsed": len(open_items)}, "archive": archive,
+            "_watermark": {"archive_ok_at": archive_ok_at,
+                           "due_again": bool(counts.get("deferred")) or not archive["ok"]}}
+
+
+def fetch_hhs(ctx) -> tuple[http.Fetched, http.Fetched | None]:
+    """HHS publishes no CSV URL; the export sits behind a JSF postback. Returns (open cases,
+    archive). Open: front page -> 'View HIPAA Breach Reports' -> CSV button. Archive: on the same
+    report page, the AJAX tab switch a browser sends on clicking 'Archive', then the same CSV
+    button with the archive tab active. One session cookie throughout; every id is found on the
+    page rather than hard-coded. The archive is None when the open list already failed."""
     import http.cookiejar as cookiejar
     import urllib.request
     jar = cookiejar.CookieJar()
@@ -316,17 +381,36 @@ def fetch_hhs(ctx) -> http.Fetched:
     btn = sources_reg.jsf_button(front.text(), r"View HIPAA Breach Reports")
     if not vs or not btn:
         return http.Fetched(front.url, 0, b"", "HHS front page changed: no ViewState or report link",
-                            front.requested_at, front.finished_at, {})
+                            front.requested_at, front.finished_at, {}), None
     post = lambda url, data: _post(opener, url, data)
     page = post(sources_reg.HHS_FRONT, {"ocrForm": "ocrForm", btn: btn, "javax.faces.ViewState": vs})
     if not page.ok:
-        return page
+        return page, None
     vs2 = sources_reg.viewstate(page.text())
     csv_btn = sources_reg.jsf_button(page.text(), r"[^>]*csv")
     if not vs2 or not csv_btn:
         return http.Fetched(page.url, 0, b"", "HHS report page changed: no CSV link", page.requested_at,
+                            page.finished_at, {}), None
+    f_open = post(sources_reg.HHS_REPORT, {"ocrForm": "ocrForm", csv_btn: csv_btn, "javax.faces.ViewState": vs2})
+    if not f_open.ok:
+        return f_open, None
+    return f_open, _fetch_hhs_archive(post, page, vs2, csv_btn)
+
+
+def _fetch_hhs_archive(post, page: http.Fetched, vs: str, csv_btn: str) -> http.Fetched:
+    tabview = sources_reg.hhs_tabview(page.text())
+    if not tabview:
+        return http.Fetched(page.url, 0, b"", "HHS report page changed: no Archive tab", page.requested_at,
                             page.finished_at, {})
-    return post(sources_reg.HHS_REPORT, {"ocrForm": "ocrForm", csv_btn: csv_btn, "javax.faces.ViewState": vs2})
+    switched = post(sources_reg.HHS_REPORT, sources_reg.hhs_archive_tab_form(tabview, vs))
+    if not switched.ok:
+        return switched
+    xml = switched.text()
+    vs_arch = sources_reg.ajax_viewstate(xml) or vs
+    # the partial response re-renders the export buttons; their ids are normally unchanged
+    arch_btn = sources_reg.jsf_button(xml, r"[^>]*csv") or csv_btn
+    return post(sources_reg.HHS_REPORT, {"ocrForm": "ocrForm", arch_btn: arch_btn, f"{tabview}_activeIndex": "1",
+                                         "javax.faces.ViewState": vs_arch})
 
 
 def _post(opener, url, data) -> http.Fetched:
@@ -1024,7 +1108,7 @@ def run(conn, args, getter=http.get, llm=None, fx=None) -> dict:
                         res = run_feed(ctx, cur, feeds[source_id])
                     else:
                         res = run_structured(ctx, cur, source_id)
-                    db.mark_source(cur, source_id, True)
+                    db.mark_source(cur, source_id, True, watermark=res.pop("_watermark", None))
                     if args.dry_run:
                         raise _DryRun()
             ctx.report["sources"].setdefault(source_id, {}).update(ok=True, **res)

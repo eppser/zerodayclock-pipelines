@@ -36,7 +36,10 @@ def store_records(cur, source_id: str, items: list[tuple[str, dict]], fetch_id,
 
     `limit` caps how many new or changed records one run writes. The rest are left unwritten,
     so the next run sees them as new and takes the next slice: a first fill of thousands of
-    regulator rows spreads over several hourly runs instead of outliving the job's timeout."""
+    regulator rows spreads over several hourly runs instead of outliving the job's timeout.
+
+    `fetch_id` is one fetch for every record, or a dict {record id: fetch id} when one list was
+    assembled from several fetches (HHS's open and archive exports)."""
     if not items:
         return {"new": 0, "changed": 0, "unchanged": 0}, set()
     ids = list({i for i, _ in items})
@@ -64,7 +67,7 @@ def store_records(cur, source_id: str, items: list[tuple[str, dict]], fetch_id,
         version = (cur_v[0] + 1) if cur_v else 1
         counts["changed" if cur_v else "new"] += 1
         changed.add(rid)
-        rows.append((source_id, rid, version, h, Jsonb(rec), fetch_id))
+        rows.append((source_id, rid, version, h, Jsonb(rec), fetch_id.get(rid) if isinstance(fetch_id, dict) else fetch_id))
     # One pipelined batch: a runner is ~100 ms from the database, and one round trip per
     # record made a 2,000-row first fill take minutes (measured 2026-10-14).
     if rows:

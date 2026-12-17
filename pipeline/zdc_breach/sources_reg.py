@@ -49,6 +49,9 @@ class Disclosure:
     url: str | None = None
     facts: list[Fact] = field(default_factory=list)
     record: dict = field(default_factory=dict)
+    # Other names the filer itself wrote for the organisation ("A LLC d/b/a B" -> ["A LLC", "B"]).
+    # Match keys only, never a hard key and never stored in `record` (that would change its hash).
+    aliases: list[str] = field(default_factory=list)
 
 
 def _d(v) -> date | None:
@@ -244,7 +247,7 @@ def parse_hhs(body: str) -> tuple[list[Disclosure], int]:
             rec["web_description"] = desc
         d = Disclosure("hhs_ocr", f"{name}|{state}|{submitted}", name, when, "regulator_filing",
                        state=state, sector=f"Health: {etype}" if etype else "Health",
-                       url="https://ocrportal.hhs.gov/ocr/breach/breach_report.jsf", record=rec)
+                       url=HHS_REPORT, record=rec, aliases=dba_names(name))
         cnt = _int(n)
         if cnt:
             # 500/501 is filed when the true count is not yet known (HHS's own threshold).
@@ -260,6 +263,73 @@ def parse_hhs(body: str) -> tuple[list[Disclosure], int]:
                 break
         out.append(d)
     return out, bad
+
+
+# "Healthcents Holdings, LLC d/b/a PayrHealth", "CCRM Practice, LLC dba Colorado Center for ...":
+# 473 of 8,196 HHS names (2026-12-17). A leak site or another regulator usually names the trading
+# name, so each part is a match key. "a/k/a" is the same statement in other words.
+_DBA = re.compile(r"\s*,?\s*\b(?:d\s*[/.]\s*b\s*[/.]\s*a|dba|doing business as|[af]\s*/\s*k\s*/\s*a|aka|fka)\b\.?:?\s*", re.I)
+
+
+def dba_names(name: str) -> list[str]:
+    """The names either side of a 'd/b/a' (or 'a/k/a'), in the filer's order; [] when there is none."""
+    parts = [p.strip(" ,;:()") for p in _DBA.split(name or "")]
+    parts = [p for p in parts if p]
+    return parts if len(parts) > 1 else []
+
+
+def hhs_merge(open_items: list[Disclosure], archive_items: list[Disclosure]) -> list[Disclosure]:
+    """One list from the two HHS tabs. A case moves from 'Under Investigation' to 'Archive' when OCR
+    closes it, keeping its name, state and submission date - so the record id is the same and the
+    archive row (which adds the Web Description) wins. Newest submission first, so a first fill that
+    store_records spreads over several runs completes the recent years before the old ones."""
+    by_id = {d.source_record_id: d for d in open_items}
+    by_id.update({d.source_record_id: d for d in archive_items})
+    return sorted(by_id.values(), key=lambda d: (d.as_of, d.source_record_id), reverse=True)
+
+
+# The archive is a closed-case list of ~7,500 rows reaching back to 2009 (2026-12-17), nearly all
+# with a Web Description. Fewer rows, or few descriptions, means the tab switch did not happen and
+# the export is the open list again (or the page changed): the archive is then reported as failed
+# rather than stored as if it were the archive.
+HHS_ARCHIVE_MIN_ROWS = 5000
+HHS_ARCHIVE_MIN_DESCRIBED = 0.5
+
+
+def hhs_archive_sane(items: list[Disclosure]) -> str | None:
+    if len(items) < HHS_ARCHIVE_MIN_ROWS:
+        return f"archive export has {len(items)} rows, expected at least {HHS_ARCHIVE_MIN_ROWS}"
+    described = sum(1 for d in items if d.record.get("web_description"))
+    if described < HHS_ARCHIVE_MIN_DESCRIBED * len(items):
+        return f"archive export: only {described} of {len(items)} rows carry a Web Description"
+    return None
+
+
+_TABVIEW = re.compile(r'id="(ocrForm:j_idt\d+):archiveTab"')
+_AJAX_VIEWSTATE = re.compile(r'<update id="[^"]*javax\.faces\.ViewState[^"]*"><!\[CDATA\[([^\]]+)\]\]>')
+
+
+def hhs_tabview(html_text: str) -> str | None:
+    """The generated id of the report page's TabView (ocrForm:j_idt31 on 2026-12-17): the parent
+    of the panel whose id ends in ':archiveTab'. Found, never hard-coded, like jsf_button."""
+    m = _TABVIEW.search(html_text)
+    return m.group(1) if m else None
+
+
+def hhs_archive_tab_form(tabview: str, viewstate_value: str) -> dict:
+    """The PrimeFaces AJAX postback a browser sends when the Archive tab is clicked."""
+    return {"javax.faces.partial.ajax": "true", "javax.faces.source": tabview,
+            "javax.faces.partial.execute": tabview,
+            "javax.faces.partial.render": "ocrForm:breachReports ocrForm:results",
+            "javax.faces.behavior.event": "tabChange", "javax.faces.partial.event": "tabChange",
+            f"{tabview}_newTab": f"{tabview}:archiveTab", f"{tabview}_tabindex": "1",
+            f"{tabview}_activeIndex": "1", "ocrForm": "ocrForm", "javax.faces.ViewState": viewstate_value}
+
+
+def ajax_viewstate(xml_text: str) -> str | None:
+    """A JSF partial response carries the next ViewState in an <update> of its own."""
+    m = _AJAX_VIEWSTATE.search(xml_text)
+    return m.group(1) if m else None
 
 
 _VIEWSTATE = re.compile(r'name="javax\.faces\.ViewState"[^>]*value="([^"]+)"')
