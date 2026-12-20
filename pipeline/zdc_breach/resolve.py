@@ -578,6 +578,16 @@ class Resolver:
                 if same:
                     incident, method = inc_id, "event_window"
                     break
+                if source_id == "hhs_ocr":
+                    # Owner 2026-12-20 (0215): inside PUBLIC_WINDOW too, an HHS filing is a possible duplicate only of
+                    # the nearest state-AG incident - never of a press, index or other HHS row, which took 401 filings
+                    # out of the regulator series. A press row about the filing is the duplicate instead (0215).
+                    gap = abs(pub - public_date)
+                    srcs = self.inc_sources.get(inc_id, set())
+                    if srcs & STATE_AG_SOURCES and "hhs_ocr" not in srcs \
+                            and inc_id not in self.private_only and (hhs_near is None or gap < hhs_near[0]):
+                        hhs_near = (gap, inc_id)
+                    continue
                 if self.passive or inc_id not in self.private_only:   # never hide a public row behind an invisible one
                     dup_of = dup_of or inc_id
         if dup_of is None and incident is None and hhs_near is not None:

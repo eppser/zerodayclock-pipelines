@@ -194,6 +194,27 @@ def test_the_hhs_window_reaches_state_ag_rows_only(conn, earlier_source):
     assert q(conn, "select possible_duplicate_of from breach_core.incidents where incident_id = %s", second) == [(None,)]
 
 
+@pytest.mark.parametrize("earlier_source, dup", [("hhs_ocr", False), ("news_hipaajournal", False), ("hibp", False),
+                                                  ("ca_ag", True)])
+def test_inside_the_public_window_too_an_hhs_filing_waits_for_a_state_ag_row(conn, earlier_source, dup):
+    """Owner 2026-12-20 (0215): 30 days apart, inside PUBLIC_WINDOW, an HHS filing is still a possible duplicate of a
+    state-AG row only; a HIPAA Journal article about the filing must not take it out of the regulator series, and a
+    press row filed AFTER it is the duplicate instead. Mutant: the hhs_ocr branch inside the window removed (the
+    90-day name rule hides the filing behind the press row)."""
+    with conn.cursor() as cur:
+        r = resolve.Resolver(cur)
+        org, how = _org(r, "Close Window Clinic")
+        first, _ = r.incident(org_id=org, org_how=how, source_id=earlier_source, record_id="x", event_date=None,
+                              public_date=date(2025, 1, 1))
+        hhs, _ = r.incident(org_id=org, org_how=how, source_id="hhs_ocr", record_id="h", event_date=None,
+                            public_date=date(2025, 1, 31))
+        later, _ = r.incident(org_id=org, org_how=how, source_id="news_hipaajournal", record_id="later", event_date=None,
+                              public_date=date(2025, 2, 10))
+        r.flush()
+    assert q(conn, "select possible_duplicate_of from breach_core.incidents where incident_id = %s", hhs) == [(first if dup else None,)]
+    assert q(conn, "select possible_duplicate_of from breach_core.incidents where incident_id = %s", later)[0][0] is not None
+
+
 def test_the_hhs_window_takes_the_nearest(conn):
     """Mutant: the oldest candidate (first in date order) kept."""
     with conn.cursor() as cur:
