@@ -311,20 +311,31 @@ def check_v2_rho_range(summary: dict, lo: float = 0.3, hi: dict | None = None) -
     The ceiling differs by side. Attack feeds report the same scanners, so their /24s overlap
     (0.85 measured, week of 2026-10-12). Host feeds list different things - C2 addresses,
     malware URLs, phishing hosts - and barely overlap: 9,186 distinct /24s of 9,291 listed
-    (0.989) that week. A 0.95 ceiling failed that real measurement; 0.995 still catches the clamp."""
+    (0.989) that week. A 0.95 ceiling failed that real measurement; 0.995 still catches the clamp.
+
+    A side left with one feed has no overlap to measure: union over sum is 1.0 by definition (and
+    the model falls back to 1.0 when no feed lists addresses). From 2026-10-26 to 2026-12 the host
+    side ran on phishing_db alone after ThreatFox and URLhaus stopped answering, and this check
+    reported "host 1.0" every week, pointing at the model instead of the missing feeds. The feed
+    loss is reported by sources_answered and v2_feeds_present; here the side is skipped and named."""
     hi = {"attack": 0.95, "host": 0.995, **(hi or {})}
-    bad = {}
+    bad, single = {}, []
     for s in ("attack", "host"):
         v = summary[s]
         if not v["feeds"] or str(v.get("union_source", "")).startswith("assumed"):
             continue
+        if len(v["feeds"]) < 2:
+            single.append(s)
+            continue
         r = v.get("rho_union")
         if r is None or not (lo <= r <= hi[s]):
             bad[s] = r
+    note = f"; not measurable (one feed): {', '.join(single)}" if single else ""
     return EvalResult("v2_rho_range", ERROR, not bad,
-                      "rho: " + ", ".join(f"{s} {summary[s].get('rho_union')} ({summary[s].get('union_source')})" for s in ("attack", "host") if summary[s]["feeds"])
-                      if not bad else "rho out of range: " + ", ".join(f"{s} {r}" for s, r in bad.items()),
-                      {"rho": {s: summary[s].get("rho_union") for s in ("attack", "host")}})
+                      ("rho: " + ", ".join(f"{s} {summary[s].get('rho_union')} ({summary[s].get('union_source')})"
+                                           for s in ("attack", "host") if summary[s]["feeds"] and s not in single) + note)
+                      if not bad else "rho out of range: " + ", ".join(f"{s} {r}" for s, r in bad.items()) + note,
+                      {"rho": {s: summary[s].get("rho_union") for s in ("attack", "host")}, "single_feed": single})
 
 
 def check_v2_param_drift(fits: list[dict], prev: dict[str, dict] | None) -> EvalResult:

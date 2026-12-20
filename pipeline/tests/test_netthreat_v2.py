@@ -334,6 +334,18 @@ def test_union_measured_and_rho_range_gates():
     assert evals.check_v2_rho_range(s6).blocking                                            # attack keeps the 0.95 ceiling
 
 
+def test_rho_range_skips_a_side_left_with_one_feed():
+    # Weeks of 2026-10-26 to 2026-12-15: abuse.ch feeds absent, host scored on phishing_db alone,
+    # rho 1.0 by definition. The feed loss is another check's error, not an overlap clamp.
+    s = _summary(host__feeds=["phishing_db"], host__absent=["threatfox", "urlhaus"])
+    s["attack"].update(union_source="side", rho_union=0.85); s["host"].update(union_source="side", rho_union=1.0)
+    r = evals.check_v2_rho_range(s)
+    assert r.passed and "not measurable (one feed): host" in r.summary and "host 1.0" not in r.summary
+    s["attack"].update(rho_union=1.0)                                                       # a two-feed clamp still fails
+    r2 = evals.check_v2_rho_range(s)
+    assert r2.blocking and "rho out of range: attack 1.0;" in r2.summary
+
+
 def test_param_drift_and_first_week_are_info():
     fits = [{"side": "attack", "alpha": {"crowdsec": 0.03}, "phi": {"crowdsec": 2.8}, "tau": 2.25},
             {"side": "host", "alpha": {"threatfox": 0.4}, "phi": {"threatfox": 0.3}, "tau": 2.16}]

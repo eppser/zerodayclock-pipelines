@@ -129,8 +129,10 @@ def render(rows: list[dict]) -> str:
 
 #: Database size (READINESS D, 2026-10-21). ONE database serves staging and production; at 5.7 GB in October 2026,
 #: mostly raw.payloads, a plan's disk limit is the slow failure no pipeline sees. Thresholds are environment knobs.
-DB_WARN_GB = float(os.environ.get("WATCHDOG_DB_WARN_GB", "6.5"))
-DB_FAIL_GB = float(os.environ.get("WATCHDOG_DB_FAIL_GB", "7.5"))
+#: 2026-12-20: disk raised by the owner from 12 GB to 20 GB (Supabase Pro, gp3; autoscale adds 1.5x at 90%, read-only
+#: at 95%). Warn at 12 GB, fail at 15 GB: room for months of ~1 GB/month growth before the disk itself is at risk.
+DB_WARN_GB = float(os.environ.get("WATCHDOG_DB_WARN_GB", "12"))
+DB_FAIL_GB = float(os.environ.get("WATCHDOG_DB_FAIL_GB", "15"))
 
 
 def size_state(size_bytes: int, warn_gb: float = DB_WARN_GB, fail_gb: float = DB_FAIL_GB) -> str:
