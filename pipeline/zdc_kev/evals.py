@@ -384,6 +384,18 @@ def check_kev_consolidated_has_no_orphans(conn) -> EvalResult:
     )
 
 
+#: The dominant observer of `od` has a live assertion for `k` at k's censoring date:
+#: rebuild_kev_consolidated's own condition for discounting the dependent (0027).
+_LIVE_DOMINANT = """exists (
+                    select 1 from core.kev_entries m
+                      left join core.upstream_canonical muc
+                             on muc.upstream_source = m.upstream_source
+                     where m.vuln_id = k.vuln_id
+                       and coalesce(muc.canonical_source, m.upstream_source) = od.dominant_observer
+                       and m.withdrawn_at is null
+                       and (m.date_added is null or m.date_added <= k.censored_at))"""
+
+
 def check_observer_dependencies_applied(conn) -> EvalResult:
     """A measured dependency must actually be discounted, on every affected row.
 
@@ -403,22 +415,26 @@ def check_observer_dependencies_applied(conn) -> EvalResult:
     with conn.cursor() as cur:
         cur.execute("select count(*) from core.observer_dependencies")
         declared = cur.fetchone()[0]
-        # A row must never count a dependent as independent while its dominant is present.
-        cur.execute("""
+        # "Present" means what rebuild_kev_consolidated means by it: the dominant holds a
+        # LIVE assertion at the row's censoring date. canonical_sources keeps withdrawn
+        # assertions for provenance, so reading it here called a discount "missed" when
+        # CISA withdrew a listing (CVE-2026-80325/-80326, 2026-12-19: KEV red three runs
+        # on correct data). Same rule as the count check below.
+        cur.execute(f"""
             select count(*) from derived.kev_consolidated k
              where exists (
                 select 1 from core.observer_dependencies od
                  where od.dependent_observer = any(k.canonical_sources)
-                   and od.dominant_observer  = any(k.canonical_sources)
+                   and {_LIVE_DOMINANT}
                    and not (od.dependent_observer = any(k.discounted_sources)))""")
         missed = cur.fetchone()[0]
-        # And must never discount one whose dominant is absent.
-        cur.execute("""
+        # And must never discount one whose dominant is not live.
+        cur.execute(f"""
             select count(*) from derived.kev_consolidated k
              where exists (
                 select 1 from core.observer_dependencies od
                  where od.dependent_observer = any(k.discounted_sources)
-                   and not (od.dominant_observer = any(k.canonical_sources)))""")
+                   and not {_LIVE_DOMINANT})""")
         over = cur.fetchone()[0]
         # The count must equal the distinct canonical observers with a LIVE assertion,
         # minus those discounted. canonical_sources keeps withdrawn assertions for

@@ -90,6 +90,12 @@ class Nvd(CveSource):
             if sub.error:
                 return sub      # cursor stays at the last window that completed
             result.cursor = w_end.isoformat()
+        # NVD answering every window with zero modified records is NVD saying nothing
+        # changed (measured 2026-12-19: a whole hour on a Saturday, totalResults 0), not
+        # a silent empty. Only when NVD itself returned no items: items that arrived and
+        # failed to parse leave `unchanged` false, so no_silent_empty still catches them.
+        if not result.records and not any(f.record_count for f in result.fetches):
+            result.unchanged = True
         return result
 
     def _sweep(self, client, result: CveCollectResult, params: dict, label: str,

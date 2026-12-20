@@ -11,6 +11,7 @@ from conftest import FIXTURES, StubClient, load_bytes, load_json, make_fetch
 from zdc_cve.models import CveRecord, NormalisationError, clamp, cve_year
 from zdc_cve.sources.base import CveSourceState
 from zdc_cve.sources.cve_project import CveProject, _read_bundle
+from zdc_cve.evals import check_no_silent_empty
 from zdc_cve.sources.nvd import Nvd, _chunk
 
 
@@ -275,8 +276,10 @@ class TestNvdCursor:
     def test_resumes_from_the_cursor_not_the_last_ok_fetch(self):
         # A failed run leaves ok fetches whose timestamps are AFTER the gap; the
         # recorded cursor is the end of the last window actually ingested.
-        cursor = datetime(2026, 9, 1, tzinfo=timezone.utc)
-        state = CveSourceState(last_success_at=datetime(2026, 9, 5, tzinfo=timezone.utc),
+        # Relative to now: a fixed date crosses MAX_SPAN_DAYS one day and turns this
+        # into a two-window run the stub was never given (it did on 2026-12-19).
+        cursor = datetime.now(timezone.utc) - timedelta(days=30)
+        state = CveSourceState(last_success_at=cursor + timedelta(days=4),
                                cursor=cursor.isoformat())
         client = StubClient([self.page([], 0)])
         Nvd(api_key="k").collect(client, state, "incremental")
@@ -311,6 +314,33 @@ class TestNvdCursor:
         before = datetime.now(timezone.utc)
         result = Nvd(api_key="k").collect(StubClient([self.page([], 0)]), state, "incremental")
         assert result.error is None and datetime.fromisoformat(result.cursor) >= before
+
+
+    def test_an_empty_window_from_nvd_is_unchanged_not_silent(self):
+        # 2026-12-19 16:50: NVD modified nothing in the hour; that run failed
+        # no_silent_empty. A window NVD answers with zero results is "nothing new".
+        state = CveSourceState(cursor=(datetime.now(timezone.utc)
+                                       - timedelta(hours=1)).isoformat())
+        result = Nvd(api_key="k").collect(StubClient([self.page([], 0)]), state, "incremental")
+        assert result.error is None and result.records == [] and result.unchanged
+        assert check_no_silent_empty([result]).passed
+
+    def test_items_that_do_not_parse_are_not_unchanged(self):
+        # NVD returned rows and none became a record: that is NOT "nothing changed".
+        state = CveSourceState(cursor=(datetime.now(timezone.utc)
+                                       - timedelta(hours=1)).isoformat())
+        result = Nvd(api_key="k").collect(StubClient([self.page([{"cve": {}}], 1)]),
+                                          state, "incremental")
+        assert result.records == [] and not result.unchanged
+        assert not check_no_silent_empty([result]).passed
+
+    def test_a_window_with_records_is_not_unchanged(self):
+        recs = load_json("nvd_page.json")["vulnerabilities"]
+        state = CveSourceState(cursor=(datetime.now(timezone.utc)
+                                       - timedelta(hours=1)).isoformat())
+        result = Nvd(api_key="k").collect(StubClient([self.page(recs, len(recs))]),
+                                          state, "incremental")
+        assert result.records and not result.unchanged
 
 
 class TestPublicationLagEval:
