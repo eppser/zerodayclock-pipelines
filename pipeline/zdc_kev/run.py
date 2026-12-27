@@ -42,6 +42,16 @@ AGREEMENT_METHOD = "v1"
 FULL_EVERY = timedelta(days=7)
 
 
+def snapshot_shrunk(live: int, seen: int, expected_min: int | None) -> str | None:
+    """Why a "complete" snapshot is too small to withdraw entries by, or None. No catalogue here has ever dropped a
+    tenth of itself in a day; a truncated or tampered response does."""
+    if expected_min and seen < expected_min:
+        return f"{seen} entries, at least {expected_min} expected"
+    if live >= 100 and seen < 0.9 * live:
+        return f"{seen} entries against {live} live"
+    return None
+
+
 def decide_mode(last_full_ok_at: datetime | None, now: datetime,
                 every: timedelta = FULL_EVERY) -> str:
     """`--mode auto`: full when no full run has SUCCEEDED within `every`.
@@ -177,7 +187,15 @@ def main(argv: list[str] | None = None) -> int:
                 counters["entries_seen"] += len(result.observations)
                 all_observations.extend(result.observations)
 
-                if result.complete_snapshot and result.error is None:
+                shrunk = snapshot_shrunk(db.live_entry_counts(conn).get(result.source_id, 0),
+                                         len({(o.upstream_source, o.source_entry_id) for o in result.observations}),
+                                         registry[result.source_id].get("expected_min_entries"))
+                if result.complete_snapshot and result.error is None and shrunk:
+                    # Before this, a truncated response withdrew the rest of the catalogue and was published, and only
+                    # then failed the yield check (security review 2026-12-27). The run fails; the entries stay.
+                    persistence_errors[result.source_id] = f"snapshot refused for withdrawals: {shrunk}"
+                    log.error("%s: %s; withdrawing nothing", result.source_id, shrunk)
+                elif result.complete_snapshot and result.error is None:
                     withdrawn = db.reconcile_withdrawals(
                         conn,
                         result.source_id,

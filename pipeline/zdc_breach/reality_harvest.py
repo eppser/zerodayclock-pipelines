@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import concurrent.futures as cf
 import html
+import html.parser
 import http.client
 import ipaddress
 import json
@@ -252,6 +253,55 @@ for _h in (_PublicHTTPHandler(), _PublicHTTPSHandler(), _WebOnlyRedirect(), urll
     _PUBLIC_WEB.add_handler(_h)
 
 
+class read_page(html.parser.HTMLParser):  # noqa: N801 - read like a function
+    """Title, og:site_name, first h1 and visible text of a page nobody vouches for, in one linear pass.
+
+    These were regular expressions with several open-ended runs: 32 KB of `<meta property="og:site_name" ` with no `>`
+    took 18 s, the 200 KB cap over an hour, and `re` holds the GIL, so one hostile page stopped every worker until the
+    job was killed (security review 2026-12-27)."""
+
+    def __init__(self, body, skip=('script', 'style')):
+        super().__init__(convert_charrefs=True)
+        self.title = self.site_name = self.h1 = None
+        self._skip, self._skipping, self._in, self._buf, self._text = skip, None, None, [], []
+        # A `<` with no `>` anywhere after it makes the parser look again from there; nothing past the last `>` is markup.
+        end = body.rfind('>') + 1
+        self.feed(body[:end])
+        self.close()
+        self.handle_data(html.unescape(body[end:].split('<', 1)[0]))
+        self.text = ' '.join(' '.join(self._text).split())
+
+    def handle_starttag(self, tag, attrs):
+        if self._skipping:
+            return
+        if tag in self._skip:
+            self._skipping = tag
+        elif tag in ('title', 'h1') and getattr(self, tag) is None:
+            self._in, self._buf = tag, []
+        elif tag == 'meta' and self.site_name is None:
+            a = dict(attrs)
+            if (a.get('property') or '').lower() == 'og:site_name' and a.get('content'):
+                self.site_name = a['content'].strip()[:120] or None
+
+    def handle_startendtag(self, tag, attrs):
+        if tag not in self._skip:
+            self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if tag == self._skipping:
+            self._skipping = None
+        elif tag == self._in:
+            setattr(self, tag, ' '.join(' '.join(self._buf).split())[:200 if tag == 'title' else 150] or None)
+            self._in = None
+
+    def handle_data(self, data):
+        if self._skipping:
+            return
+        if self._in:
+            self._buf.append(data)
+        self._text.append(data)
+
+
 def fetch_home(h):
     """One GET of / (https, https://www., then http): status, final URL, title, og:site_name, parked."""
     o = {'host': h}
@@ -262,12 +312,8 @@ def fetch_home(h):
                 body = r.read(200000).decode(r.headers.get_content_charset() or 'utf-8', errors='replace')
                 o['status'] = r.status
                 o['final_url'] = r.geturl()
-            m = re.search(r'<title[^>]*>(.*?)</title>', body, re.I | re.S)
-            o['title'] = html.unescape(re.sub(r'\s+', ' ', m.group(1))).strip()[:200] if m else None
-            m = (re.search(r'<meta[^>]+property=["\']og:site_name["\'][^>]+content=["\']([^"\']+)', body, re.I)
-                 or re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:site_name', body, re.I))
-            o['og_site_name'] = html.unescape(m.group(1)).strip()[:120] if m else None
-            txt = re.sub(r'<[^>]+>', ' ', re.sub(r'(?is)<(script|style).*?</\1>', ' ', body))
+            page = read_page(body)
+            o['title'], o['og_site_name'], txt = page.title, page.site_name, page.text
             o['parked'] = bool(PARK.search((o.get('title') or '') + ' ' + txt[:4000]))
             if norm_host(o['final_url']) != h:
                 o['redirect_host'] = norm_host(o['final_url'])
@@ -383,11 +429,9 @@ def page(url):
             body = r.read(150000).decode(r.headers.get_content_charset() or 'utf-8', errors='replace')
             st = r.status
             fu = r.geturl()
-        t = re.search(r'<title[^>]*>(.*?)</title>', body, re.I | re.S)
-        h1 = re.search(r'<h1[^>]*>(.*?)</h1>', body, re.I | re.S)
-        txt = re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', ' ', re.sub(r'(?is)<(script|style|nav|header).*?</\1>', ' ', body)))).strip()
-        return {'url': url, 'status': st, 'final_url': fu, 'title': html.unescape(re.sub(r'\s+', ' ', t.group(1))).strip()[:200] if t else None,
-                'h1': re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', ' ', h1.group(1)))).strip()[:150] if h1 else None, 'text': txt[:300]}
+        page = read_page(body, skip=('script', 'style', 'nav', 'header'))
+        return {'url': url, 'status': st, 'final_url': fu, 'title': page.title,
+                'h1': page.h1, 'text': page.text[:300]}
     except urllib.error.HTTPError as e:
         return {'url': url, 'status': e.code}
     except Exception as e:  # noqa: BLE001

@@ -371,6 +371,19 @@ def render(results: list[Result]) -> str:
     return "\n".join(lines)
 
 
+def public_view(results: list[Result]) -> list[Result]:
+    """What a PUBLIC log, summary and artifact may carry. A failed exposure or open-admin check used to name the
+    relation or the hostname, telling everyone where the hole was before it was closed (security review 2026-12-27).
+    Names go to stderr only with --show-names, for a run at the owner's own terminal."""
+    hidden = ("anon", "exposure", "deployment_admin", "admin")
+    out = []
+    for r in results:
+        if not r.passed and r.name.startswith(hidden):
+            r = Result(r.name, r.severity, False, "failed; run the probe locally with --show-names for what is open", {})
+        out.append(r)
+    return out
+
+
 def step_summary(results: list[Result], title: str) -> str:
     rows = ["| check | result | detail |", "|---|---|---|"]
     for r in results:
@@ -384,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--exposure", action="store_true", help="database-side anon exposure check (DATABASE_URL)")
     ap.add_argument("--skip-deployments", action="store_true")
+    ap.add_argument("--show-names", action="store_true", help="name what is open; never in a public workflow")
     args = ap.parse_args(argv)
 
     if args.exposure:
@@ -401,6 +415,8 @@ def main(argv: list[str] | None = None) -> int:
             results += deployment_checks()
         title = "Site probe: live site"
 
+    if not args.show_names:
+        results = public_view(results)
     print(render(results), file=sys.stderr)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:

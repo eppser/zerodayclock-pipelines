@@ -81,10 +81,12 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           CROWDSEC_TRACKER_API_KEY: ${{ secrets.CROWDSEC_TRACKER_API_KEY }}
+          # Through the environment, never pasted into the script: an input is text, not shell.
+          SINCE_DAYS: ${{ github.event.inputs.since_days || '30' }}
+          ALL_CVES: ${{ github.event.inputs.all_cves == 'true' && '--all' || '' }}
         run: |
           python -m zdc_crowdsec.run \
-            --since-days "${{ github.event.inputs.since_days || '30' }}" \
-            ${{ github.event.inputs.all_cves == 'true' && '--all' || '' }} \
+            --since-days "$SINCE_DAYS" ${ALL_CVES:+--all} \
             --trigger "${{ github.event_name }}" \
             --report crowdsec-report.json
 

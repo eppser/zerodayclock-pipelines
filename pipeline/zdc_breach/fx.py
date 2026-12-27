@@ -32,7 +32,11 @@ class Fx:
             self.error = f.error or f"HTTP {f.status}"
             return
         with zipfile.ZipFile(io.BytesIO(f.body)) as z:
-            text = z.read(z.namelist()[0]).decode()
+            info = z.infolist()[0]
+            if info.file_size > 50 * 1024 * 1024:   # the file is ~1 MB
+                self.error = "ECB file inflates past 50 MB"
+                return
+            text = z.read(info).decode()
         lines = text.strip().splitlines()
         header = [h.strip() for h in lines[0].split(",")]
         for line in lines[1:]:

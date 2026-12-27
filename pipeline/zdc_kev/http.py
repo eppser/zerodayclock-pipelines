@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -59,6 +60,24 @@ USER_AGENT = (
 RETRY_STATUS = {429, 500, 502, 503, 504}
 
 
+# What a response may inflate to. The largest one read here, VulnCheck's bulk file, is a small fraction of this.
+MAX_BYTES = 512 * 1024 * 1024
+
+
+class TooLarge(Exception):
+    pass
+
+
+def _read_capped(response: httpx.Response, cap: int) -> bytes:
+    """The decoded body, or TooLarge: a small compressed response can otherwise inflate past the runner's memory."""
+    out = bytearray()
+    for chunk in response.iter_bytes(64 * 1024):
+        out += chunk
+        if len(out) > cap:
+            raise TooLarge(f"response larger than {cap} bytes")
+    return bytes(out)
+
+
 class RateLimiter:
     """Simple minimum-interval limiter, per client."""
 
@@ -85,14 +104,21 @@ class PoliteClient:
         max_attempts: int = 4,
         headers: dict[str, str] | None = None,
         sleeper=time.sleep,
+        follow_redirects: bool | None = None,
+        max_bytes: int = MAX_BYTES,
     ) -> None:
         self.source_id = source_id
         self.limiter = RateLimiter(per_minute)
         self.max_attempts = max_attempts
         self._sleep = sleeper
+        self.max_bytes = max_bytes
+        # httpx drops Authorization when a redirect leaves the host, and no other header: a key in a header of its own
+        # (NVD's apiKey) would be sent to whatever host the redirect names. Such a client does not follow redirects.
+        own_key = any(re.search(r"key|token|secret", k, re.I) for k in (headers or {}))
+        self.follow_redirects = (not own_key) if follow_redirects is None else follow_redirects
         self._client = httpx.Client(
             timeout=timeout,
-            follow_redirects=True,
+            follow_redirects=self.follow_redirects,
             headers={"User-Agent": USER_AGENT, **(headers or {})},
         )
 
@@ -146,7 +172,14 @@ class PoliteClient:
                 )
                 if no_auth:
                     request.headers.pop("Authorization", None)
-                response = self._client.send(request, follow_redirects=True)
+                response = self._client.send(request, follow_redirects=self.follow_redirects, stream=True)
+                try:
+                    body = _read_capped(response, self.max_bytes)
+                finally:
+                    response.close()
+            except TooLarge as exc:
+                last_error = str(exc)   # not retried: it would be as large again
+                break
             except httpx.HTTPError as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 log.warning("%s attempt %d/%d failed: %s", record.url, attempt, self.max_attempts, last_error)
@@ -175,10 +208,13 @@ class PoliteClient:
 
             if response.status_code >= 400:
                 # A 403 after a healthy run is a block, not absence of data.
-                last_error = f"HTTP {response.status_code}: {response.text[:300]}"
+                last_error = f"HTTP {response.status_code}: {body[:300].decode('utf-8', 'replace')}"
                 break
 
-            body = response.content
+            if response.status_code >= 300:   # a redirect this client does not follow is not an answer
+                last_error = f"HTTP {response.status_code}: redirect refused"
+                break
+
             record.body = body
             record.bytes_downloaded = len(body)
             record.content_hash = hashlib.sha256(body).hexdigest()

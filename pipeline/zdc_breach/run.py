@@ -200,7 +200,7 @@ def run_structured(ctx, cur, source_id: str) -> dict:
                 res["site"] = run_wa_site(ctx, cur)
         except Exception as e:  # noqa: BLE001 - reported; the wa_site eval fails on it
             log.warning("wa_ag site list failed: %s", type(e).__name__)
-            res["site"] = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+            res["site"] = {"ok": False, "error": error_label(e)}
     return res
 
 
@@ -1148,10 +1148,10 @@ def run(conn, args, getter=http.get, llm=None, fx=None) -> dict:
             ctx.report["sources"].setdefault(source_id, {}).update(ok=True, dry_run=True, **res)
         except Exception as e:  # noqa: BLE001 - one source must not stop the others
             log.warning("source %s failed: %s", source_id, type(e).__name__)
-            ctx.report["sources"].setdefault(source_id, {}).update(ok=False, error=f"{type(e).__name__}: {str(e)[:200]}")
+            ctx.report["sources"].setdefault(source_id, {}).update(ok=False, error=error_label(e))
             if not args.dry_run:
                 with conn.transaction(), conn.cursor() as cur:
-                    db.mark_source(cur, source_id, False, f"{type(e).__name__}: {str(e)[:300]}")
+                    db.mark_source(cur, source_id, False, error_label(e))
     if not args.sources or "extract" in wanted:
         ctx.report["extraction"] = run_extraction(ctx, conn)
         ctx.report["cve_extraction"] = run_cve_extraction(ctx, conn)
@@ -1164,7 +1164,7 @@ def run(conn, args, getter=http.get, llm=None, fx=None) -> dict:
                 ctx.report["linkage"] = linkage_db.refresh(cur)
         except Exception as e:  # noqa: BLE001 - reported, and the eval below sees stale clusters
             log.warning("linkage failed: %s", type(e).__name__)
-            ctx.report["linkage"] = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+            ctx.report["linkage"] = {"ok": False, "error": error_label(e)}
     try:
         with conn.transaction(), conn.cursor() as cur:
             # Leak claims attach by domain to incidents created by any source this run,
@@ -1302,7 +1302,25 @@ def backfill_news(conn, args, getter=http.get) -> dict:
     return out
 
 
+def error_label(e: Exception) -> str:
+    """What a public report and log may say about a failure: its class, and Postgres's five-character code. A database
+    error's own text quotes the row it refused - an organisation name, a leak post (security review 2026-12-27)."""
+    state = getattr(e, "sqlstate", None)
+    return f"{type(e).__name__} ({state})" if state else type(e).__name__
+
+
 def main(argv=None) -> int:
+    """The run, with any uncaught failure reduced to `error_label`: the traceback would go to a public log."""
+    try:
+        return _main(argv)
+    except Exception as e:  # noqa: BLE001 - exit 1 as an uncaught exception would, without its text
+        import traceback
+        at = traceback.extract_tb(e.__traceback__)[-1]
+        log.error("run failed: %s at %s:%s", error_label(e), os.path.basename(at.filename), at.lineno)
+        return 1
+
+
+def _main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="zdc-breach")
     ap.add_argument("--sources", default="")
     ap.add_argument("--force", action="store_true", help="ignore per-source cadence")

@@ -27,6 +27,18 @@ def clean(text: str) -> str:
     return strip_tags(text).replace("\x00", "")
 
 
+def _storable(v):
+    """clean() removes a raw NUL; JSON can also spell one (`\\u0000`), or half a surrogate pair, and Postgres refuses
+    both: one such post failed its whole tracker every hour it stayed in the feed (security review 2026-12-27)."""
+    if isinstance(v, str):
+        return clean(v).encode("utf-8", "ignore").decode("utf-8")
+    if isinstance(v, list):
+        return [_storable(x) for x in v]
+    if isinstance(v, dict):
+        return {_storable(k): _storable(x) for k, x in v.items()}
+    return v
+
+
 @dataclass
 class Fetched:
     url: str
@@ -49,7 +61,7 @@ class Fetched:
         return clean(self.body.decode("utf-8", "replace"))
 
     def json(self):
-        return json.loads(self.text())
+        return _storable(json.loads(self.text()))
 
 
 class _HttpsOnly(urllib.request.HTTPRedirectHandler):

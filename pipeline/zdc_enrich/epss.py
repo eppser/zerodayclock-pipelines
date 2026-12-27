@@ -28,10 +28,11 @@ TWO TRAPS, BOTH MEASURED
 
 from __future__ import annotations
 
-import gzip
+import zlib
 import logging
 from datetime import date
 
+from zdc_breach.http import gunzip_capped
 from zdc_kev.http import PoliteClient
 from zdc_kev.models import FetchRecord
 
@@ -58,8 +59,11 @@ def _decompress(body: bytes) -> str:
     Some CDN configurations do both. Handle either without guessing from headers.
     """
     try:
-        return gzip.decompress(body).decode("utf-8", errors="replace")
-    except (OSError, EOFError):
+        text = gunzip_capped(body, 200 * 1024 * 1024)   # the file is ~10 MB
+        if text is None:
+            raise ValueError("EPSS file inflates past 200 MB")
+        return text.decode("utf-8", errors="replace")
+    except (OSError, EOFError, zlib.error):
         return body.decode("utf-8", errors="replace")
 
 
