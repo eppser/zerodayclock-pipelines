@@ -84,11 +84,36 @@ FEEDS = (
 INCIDENT = re.compile(
     r"\b(breach|breached|ransomware|ransom|extort|hack(?:ed|ers?)?|cyberattack|cyber[- ]attack|"
     r"cyber incident|security incident|data leak|leaked|stolen data|data theft|compromis|"
-    r"exposed (?:data|records|database)|intrusion|notif(?:y|ies|ied|ication) (?:patients|customers|individuals))", re.I)
-# Japanese, applied alongside: unauthorised access, information leak (漏えい/漏洩), outflow,
-# ransomware, cyberattack, ransom, malware, infection, theft, compromise, mis-sent mail, loss.
-INCIDENT_JA = re.compile(r"不正アクセス|情報漏え?い|漏洩|流出|ランサムウェア|サイバー攻撃|身代金|マルウェア|感染|"
-                         r"窃取|侵害|誤送信|紛失")
+    r"exposed (?:data|records|database)|intrusion|notif(?:y|ies|ied|ication) (?:patients|customers|individuals)|"
+    # ADR 0013, measured 2026-12-27 on 649 live items. The terms above read a story only if it
+    # says "breach", "hack" or "cyberattack"; the reports of the ARTEX weeks say "hit by ... attacks",
+    # "takes ... offline", "forces ... to shut down", "disrupts", "targets three companies". These
+    # admit them. They also admit vulnerability and malware news ("exploited in attacks"), which the
+    # model answers with is_incident_report=false: a wasted call costs a tenth of a cent, a dropped
+    # item is a victim nobody reads about. analysis/breach-news-filter-20261227 reproduces the count.
+    # The broadest words are matched in the TITLE only: see INCIDENT_TITLE.
+    r"attack|hit by|shut(?:s|ting)? ?down|wiper|"
+    r"stole|stolen|steal(?:s|ing)?|theft|supply[- ]chain|sabotage|crippl|"
+    r"knock(?:s|ed)? (?:out|off)|heist|hijack|takeover|defac|skimm|"
+    r"unauthori[sz]ed|expos(?:ed|es)|leak|left online|publicly accessible|unsecured|misconfigur|"
+    # what follows a breach: read as follow-ups, which attach to an existing incident and never open one
+    r"fined|reprimand|lawsuit|sued|settle(?:s|d|ment))", re.I)
+# TITLE ONLY (advisor review, ADR 0013). These words are in the summary of most security news -
+# patches, products, threat reports - and measured on the 148 items the wider filter first admitted,
+# 53 matched in the summary alone and almost none of those named a victim. In a headline they do
+# mark a victim story often enough to keep ("Exchange confirms ... exploit drained wallets").
+INCIDENT_TITLE = re.compile(
+    r"\b(outage|offline|disrupt|victim|infect|espionage|exploit|target(?:s|ed)|malware|incident|exposure)", re.I)
+# Japanese, applied alongside: unauthorised access, leak (漏えい/漏洩, with or without 情報), outflow,
+# ransomware, cyberattack, ransom, malware, infection, theft, compromise, mis-sent mail, loss,
+# tampering, unauthorised login/use, account takeover, data taken out, misconfiguration, published
+# by mistake. Korean: hacking, leak, breach, ransom (one English-language feed carries Korean items).
+INCIDENT_JA = re.compile(r"不正アクセス|漏え?い|漏洩|流出|ランサムウェア|サイバー攻撃|身代金|マルウェア|感染|"
+                         r"窃取|侵害|誤送信|紛失|改ざん|不正ログイン|不正利用|乗っ取り|持ち出し|設定不備|誤公開|誤掲載|"
+                         r"해킹|유출|침해|랜섬")
+# Feeds that carry nothing but breach reports: every item is read. A keyword filter can only lose
+# stories here ("... posed as an Air Force colonel to enter a DoD platform" has no incident word).
+ALWAYS_RELEVANT = frozenset({"news_databreaches", "news_hipaajournal"})
 
 
 @dataclass
@@ -102,7 +127,9 @@ class Item:
 
     @property
     def relevant(self) -> bool:
-        return bool(INCIDENT.search(self.title) or INCIDENT.search(self.summary[:1500])
+        return bool(self.source_id in ALWAYS_RELEVANT
+                    or INCIDENT.search(self.title) or INCIDENT.search(self.summary[:1500])
+                    or INCIDENT_TITLE.search(self.title)
                     or INCIDENT_JA.search(self.title) or INCIDENT_JA.search(self.summary[:1500]))
 
 

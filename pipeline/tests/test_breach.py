@@ -794,8 +794,8 @@ def test_language_detection():
     assert extract.language("Acme (アクメ) was breached; the attackers took 2 TB of data from its servers.") == "ja"
 
 
-def test_prompt_v4_carries_organization_en_and_the_no_translation_rule():
-    assert extract.SCHEMA_VERSION == "breach-extract-v4"
+def test_prompt_carries_organization_en_and_the_no_translation_rule():
+    assert extract.SCHEMA_VERSION == "breach-extract-v5"
     assert '"organization_en"' in extract.SYSTEM and "Never translate" in extract.SYSTEM
     assert "126万" in extract.SYSTEM and "最大" in extract.SYSTEM
 
@@ -1094,3 +1094,317 @@ def test_hhs_archive_row_carries_a_data_types_claim_open_rows_none():
     assert [f.value_text for f in dt] == ["clinical, demographic information"]
     assert ds[0].basis == "regulator_filing" and ds[0].record["web_description"].startswith("The PHI involved")
     assert not any(f.field == "data_types" for f in ds[1].facts) and "web_description" not in ds[1].record
+
+
+# ---- ADR 0013: the Anthropic reader, and the keyword filter that decides what it is given ---------
+FAKE_ANT_KEY = "sk-" + "ant-" + "api03-" + "abcdef0123456789" * 3
+
+
+class _Usage:
+    def __init__(self, i=1000, o=200, w=0, r=0):
+        self.input_tokens, self.output_tokens = i, o
+        self.cache_creation_input_tokens, self.cache_read_input_tokens = w, r
+
+
+class _Block:
+    def __init__(self, text, kind="text"):
+        self.type, self.text = kind, text
+
+
+class _Msg:
+    def __init__(self, text, stop="end_turn", usage=None, thinking=False):
+        self.content = ([_Block("", "thinking")] if thinking else []) + [_Block(text)]
+        self.stop_reason, self.usage, self.model = stop, usage or _Usage(), "claude-haiku-5-5"
+
+
+class _FakeAnthropic:
+    """Stands where anthropic.Anthropic() would: records the request, returns or raises."""
+
+    def __init__(self, reply):
+        self.reply, self.requests = reply, []
+        self.messages = self
+
+    def create(self, **kw):
+        self.requests.append(kw)
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+
+def _ant(reply, **kw):
+    fake = _FakeAnthropic(reply)
+    return llm.Anthropic("", kw.pop("month", 0), kw.pop("today", 0), model="claude-haiku-5-5", client=fake, **kw), fake
+
+
+def test_anthropic_reads_json_and_records_the_price():
+    c, fake = _ant(_Msg('{"is_incident_report": false, "incidents": []}', usage=_Usage(1000, 200), thinking=True))
+    r = c.json("SYSTEM", "USER")
+    assert r.ok and r.data == {"is_incident_report": False, "incidents": []} and r.provider == "anthropic"
+    # 1,000 in at $0.10/M + 200 out at $0.50/M
+    assert r.cost_usd == pytest.approx(0.0002) and c.spent_today == pytest.approx(0.0002)
+    req = fake.requests[0]
+    assert req["model"] == "claude-haiku-5-5" and req["output_config"] == {"effort": "medium"}
+    assert req["system"][0]["text"] == "SYSTEM" and req["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert req["messages"] == [{"role": "user", "content": "USER"}]
+    # the API rejects sampling parameters and a prefilled assistant turn on this model
+    assert not {"temperature", "top_p", "top_k"} & set(req) and len(req["messages"]) == 1
+
+
+def test_anthropic_cost_counts_cache_tokens():
+    # 1.25x for a cache write, 0.1x for a cache read
+    assert llm.anthropic_cost_usd("claude-haiku-5-5", _Usage(i=0, o=0, w=1_000_000)) == pytest.approx(0.125)
+    assert llm.anthropic_cost_usd("claude-haiku-5-5", _Usage(i=0, o=0, r=1_000_000)) == pytest.approx(0.01)
+    c, _ = _ant(_Msg("{}", usage=_Usage(i=100, o=10, w=900, r=5000)))
+    assert c.json("s", "u").input_tokens == 6000         # every token the prompt held, cached or not
+
+
+def test_anthropic_fenced_json_is_read_and_prose_is_not():
+    c, _ = _ant(_Msg('```json\n{"is_incident_report": true, "incidents": []}\n```'))
+    assert c.json("s", "u").data["is_incident_report"] is True
+    c, _ = _ant(_Msg("I cannot find an incident in this article."))
+    r = c.json("s", "u")
+    assert not r.ok and r.data is None and r.error.startswith("unparseable")
+    assert r.cost_usd > 0 and c.spent_today == r.cost_usd      # a useless answer was still paid for
+    with pytest.raises(ValueError):
+        llm.parse_json_object("[1, 2]")
+
+
+@pytest.mark.parametrize("stop", ["refusal", "max_tokens", "pause_turn"])
+def test_anthropic_incomplete_answer_is_a_failed_call(stop):
+    # a truncated reply can still be valid JSON up to its last brace; it must not be filed
+    c, _ = _ant(_Msg('{"is_incident_report": true, "incidents": []}', stop=stop))
+    r = c.json("s", "u")
+    assert not r.ok and r.data is None and r.error == f"stopped: {stop}" and r.cost_usd > 0
+
+
+def test_anthropic_budget_guard_refuses_before_calling():
+    c, fake = _ant(_Msg("{}"), month=llm.MONTHLY_CAP_USD)
+    with pytest.raises(llm.BudgetExceeded):
+        c.json("s", "u")
+    assert not fake.requests
+
+
+def test_anthropic_api_errors_become_failed_calls_without_the_key():
+    import anthropic
+    import httpx2
+
+    def status(cls, code):
+        req = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+        return cls(f"bad key {FAKE_ANT_KEY}", response=httpx2.Response(code, request=req), body=None)
+
+    for exc, want in ((status(anthropic.AuthenticationError, 401), "401"), (status(anthropic.RateLimitError, 429), "429"),
+                      (status(anthropic.InternalServerError, 500), "HTTP 500"),
+                      (anthropic.APIConnectionError(request=httpx2.Request("POST", "https://api.anthropic.com")), "connection")):
+        c, _ = _ant(exc)
+        r = c.json("s", "u")
+        assert not r.ok and want in r.error and r.cost_usd == 0 and c.spent_today == 0
+        assert FAKE_ANT_KEY not in r.error
+
+
+def test_anthropic_refuses_a_bad_key_and_an_unpriced_model():
+    with pytest.raises(ValueError):
+        llm.Anthropic("sk-or-v1-notanthropic", 0, 0, model="claude-haiku-5-5")
+    with pytest.raises(ValueError):                  # a model with no price would be recorded as free
+        llm.Anthropic(FAKE_ANT_KEY, 0, 0, model="claude-some-future-model")
+    assert FAKE_ANT_KEY not in llm.redact(f"x {FAKE_ANT_KEY} y") and FAKE_KEY not in llm.redact(FAKE_KEY)
+
+
+def test_client_from_env_says_why_there_is_no_reader():
+    assert llm.client_from_env(0, 0, {}) == (None, "BREACH_LLM is not set to anthropic or openrouter")
+    c, why = llm.client_from_env(0, 0, {"BREACH_LLM": "anthropic"})
+    assert c is None and "ANTHROPIC_API_KEY" in why
+    c, why = llm.client_from_env(0, 0, {"BREACH_LLM": "openrouter", "ANTHROPIC_API_KEY": FAKE_ANT_KEY})
+    assert c is None and "OPENROUTER_API_KEY" in why         # the other provider's key is not borrowed
+    c, why = llm.client_from_env(1.5, 0.5, {"BREACH_LLM": "openrouter", "OPENROUTER_API_KEY": FAKE_KEY})
+    assert type(c) is llm.OpenRouter and why is None and c.spent_month == 1.5
+    # a key in the environment without BREACH_LLM does not switch a paid reader on
+    assert llm.client_from_env(0, 0, {"ANTHROPIC_API_KEY": FAKE_ANT_KEY, "OPENROUTER_API_KEY": FAKE_KEY})[0] is None
+
+
+def _item(title, summary=""):
+    return sources_news.Item("news_x", "g", "https://example.com/a", title, None, summary)
+
+
+# Shapes of real headlines the filter dropped in December 2026 (ADR 0013): none says "breach",
+# "hack" or "cyberattack". Organisation names are placeholders.
+@pytest.mark.parametrize("title", [
+    "Government Agencies Hit by AI-Driven Attacks",
+    "Never-before-seen cyberweapon used in water system attacks",
+    "Agentic Attack on Engine Diagnostics Maker Rapidly Infects Supply Chain",
+    "Exchange confirms Christmas Day exploit drained customer wallets",
+    "AI-Assisted Campaign Targets Aerospace and Defense Firms",
+    "AI-driven attack forces Example Corp to shut down its cloud platform",
+    "Example Health takes software used by 65,000 providers offline over a 'security concern'",
+    "Example Cloud Halts Service Over Unauthorized Access",
+    "Port Operator Reboots After Malware Incident",
+    "AI-Linked Attack on Exam Board Disrupts Financial Aid Applications",
+    "Database dump left online; 265,000 Customers May Have Had Personal Data Exposed",
+    "Jailbroken AI Agent Ran Two-Week Attack on European Telecom",
+])
+def test_filter_keeps_victim_stories_without_the_word_breach(title):
+    assert _item(title).relevant
+
+
+@pytest.mark.parametrize("title", [
+    "Example Corp to buy Example Security to add AI-driven testing",
+    "Privacy Is Hard. Standards Body Updates Framework to Make It Easier",
+    "Regulator Adds New Security Features to Advanced Protection",
+    "How Agentic AI Is Reshaping the Modern SOC",
+    "Most SecOps Leaders Are Changing the L1 Role as Agent Use Grows",
+])
+def test_filter_still_drops_what_cannot_name_a_victim(title):
+    # the test that the filter is still a filter: widened to everything, it would pass the list above too
+    assert not _item(title).relevant
+
+
+def test_filter_reads_the_summary_too():
+    assert _item("Statement from Example Corp", "Systems were taken offline after an intrusion.").relevant
+    assert not _item("Statement from Example Corp", "We are pleased to announce our quarterly results.").relevant
+
+
+def test_client_from_env_never_raises_on_a_key_of_the_wrong_shape_or_an_unpriced_model(monkeypatch):
+    # advisor review: a pasted wrong secret killed main() before any source was collected
+    c, why = llm.client_from_env(0, 0, env={"BREACH_LLM": "anthropic", "ANTHROPIC_API_KEY": "not-a-key-0123456789"})
+    assert c is None and "cannot start" in why and "0123456789" not in why
+    c, why = llm.client_from_env(0, 0, env={"BREACH_LLM": "anthropic", "ANTHROPIC_API_KEY": FAKE_ANT_KEY})
+    assert c is None and "no price on record" in why         # the model in use here is not an Anthropic one
+    monkeypatch.setattr(llm, "MODEL", "claude-haiku-5-5")
+    c, why = llm.client_from_env(0, 0, env={"BREACH_LLM": "anthropic", "ANTHROPIC_API_KEY": FAKE_ANT_KEY + "\n"})
+    assert c is not None and why is None                     # trailing whitespace from a pasted secret
+
+
+def test_anthropic_error_the_sdk_does_not_classify_is_a_failed_call():
+    import anthropic
+
+    class Odd(anthropic.APIError):
+        def __init__(self):
+            Exception.__init__(self, "body with Acme Widgets in it")
+
+    c, _ = _ant(Odd())
+    r = c.json("s", "u")
+    assert not r.ok and r.error == "api error: Odd" and r.cost_usd == 0
+
+
+def test_broad_words_admit_a_story_from_its_title_only():
+    # advisor review: "malware", "exploit", "targets" in a SUMMARY is patch and product news
+    assert _item("Exchange confirms Christmas Day exploit drained customer wallets", "").relevant
+    assert not _item("Vendor ships monthly update", "The update fixes a flaw that malware could exploit to target users.").relevant
+    assert _item("Quarterly update", "The retailer said attackers stole customer records.").relevant   # narrow words still read the summary
+
+
+def test_breach_only_feeds_are_read_whole():
+    i = sources_news.Item("news_databreaches", "g", "https://example.com/a",
+                          "Agents posed as a colonel to enter a defence platform", None, "")
+    assert i.relevant and not _item(i.title, "").relevant
+
+
+def test_japanese_and_korean_incident_words():
+    for t in ("楽天証券、漏えいの原因を公表", "ウェブサイトが改ざんされた", "不正ログインによる被害", "設定不備で個人情報が閲覧可能に",
+              "LG 해킹 피해 확인"):
+        assert _item(t, "").relevant, t
+    assert not _item("新製品を発表", "").relevant
+
+
+# ---- ADR 0013, owner decision 2026-12-27: a victim is named at confidence 0.6 or more, with its sentence ----
+V_DOC = ("Sainsbury\u2019s said hackers may have obtained names and home addresses from its ordering website. "
+         "German drugstore retailer dm informed customers that their personal information was exposed. "
+         "The supplier's customers include several credit unions. Hackers claim to have breached Globex.")
+
+
+def _victim(org, conf, quote, **kw):
+    return {"organization": org, "confidence": conf, "victim_quote": quote, "facts": [], **kw}
+
+
+def _named(incs):
+    return {i.organization: next((c for c in i.candidates if c.field == "victim"), None) for i in incs}
+
+
+def test_victim_below_sixty_percent_is_not_named_at_all():
+    q = "German drugstore retailer dm informed customers that their personal information was exposed."
+    out = {"is_incident_report": True, "incidents": [_victim("dm", 0.6, q), _victim("Globex", 0.4, "Hackers claim to have breached Globex.")]}
+    got = _named(extract.validate(out, V_DOC))
+    assert list(got) == ["dm"] and got["dm"].accepted and got["dm"].value == 0.6      # a two-letter name, named as a word
+    assert extract._confidence(85) == 0.85 and extract._confidence("x") is None and extract._confidence(True) is None
+
+
+def test_victim_sentence_must_be_in_the_document_and_name_the_organisation():
+    q = "Sainsbury\u2019s said hackers may have obtained names and home addresses from its ordering website."
+    out = {"is_incident_report": True, "incidents": [
+        _victim("Sainsbury's", 0.8, q),                                              # straight vs curly apostrophe
+        _victim("Initech", 0.9, "Initech confirmed the breach on Monday."),          # a sentence the article never wrote
+        _victim("Hooli", 0.8, "German drugstore retailer dm informed customers that their personal information was exposed.")]}
+    got = _named(extract.validate(out, V_DOC))
+    assert got["Sainsbury's"].accepted
+    assert got["Initech"].reject_reason == "quote_not_in_document"
+    assert got["Hooli"].reject_reason == "subject_not_named"                        # being in the article is not enough
+
+
+def test_victim_named_by_the_headline_counts():
+    out = {"is_incident_report": True, "incidents": [_victim("Hood River Dental", 0.8, "Hood River Dental reports two data breaches")]}
+    [i] = extract.validate(out, "The practice notified 31,000 patients.", "Hood River Dental reports two data breaches")
+    assert _named([i])["Hood River Dental"].accepted
+    [i] = extract.validate(out, "The practice notified 31,000 patients.")           # no title: the sentence is nowhere
+    assert not _named([i])["Hood River Dental"].accepted
+
+
+def test_attackers_word_alone_names_nobody_and_a_description_is_not_a_name():
+    out = {"is_incident_report": True, "incidents": [
+        _victim("Globex", 0.7, "Hackers claim to have breached Globex.", source_of_account="threat_actor_claim"),
+        _victim("several credit unions", 0.8, "The supplier's customers include several credit unions.")]}
+    got = _named(extract.validate(out, V_DOC))
+    assert list(got) == ["Globex"] and got["Globex"].reject_reason == "attacker_claim_only"
+    for d in ("naval shipbuilder", "Irish credit unions", "Victim A", "Greek government entity",
+              "unnamed educational institutions in New York", "supermarkets in Europe"):
+        assert extract.not_a_name(d), d
+    for n in ("dm", "Sainsbury's", "Bank of Ireland", "eBay", "大阪市", "Marks & Spencer"):
+        assert not extract.not_a_name(n), n
+
+
+def test_output_without_a_confidence_files_no_naming_claim():
+    # a v4 answer (the 2,753 filed on 2026-12-27) is validated as before
+    out = {"is_incident_report": True, "incidents": [{"organization": "dm", "facts": []}]}
+    [i] = extract.validate(out, V_DOC)
+    assert i.confidence is None and not [c for c in i.candidates if c.field == "victim"]
+
+
+def test_the_activated_reader_is_the_one_the_workflow_runs():
+    # 0220 activates 'victim' for ONE extractor id. Editing the prompt changes the id: the new version then
+    # starts inactive, and this test says so before a deploy quietly stops naming anybody.
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parents[2]
+    mig, wf = root / "supabase/migrations/0220_breach_victim_naming.sql", root / "public-pipelines/workflows/breach-pipeline.yml"
+    if not mig.exists() or not wf.exists():
+        pytest.skip("the public mirror carries the pipeline only")
+    model = "anthropic/claude-haiku-5.5"
+    assert f"llm:{model}@{extract.prompt_hash(model)}'" in mig.read_text()
+    w = wf.read_text()
+    assert f"BREACH_LLM_MODEL: {model}" in w and "BREACH_LLM: openrouter" in w
+
+
+def test_a_sentence_that_only_reports_the_attackers_claim_names_nobody():
+    # advisor review 3: the model called the account "news" and the sentence was the gang's own post
+    doc = "Globex Inc was allegedly breached, according to a post on a leak site by the Akira gang. Nestle confirmed that the hackers who claimed the attack had copied employee files."
+    out = {"is_incident_report": True, "incidents": [
+        _victim("Globex Inc", 0.6, "Globex Inc was allegedly breached, according to a post on a leak site by the Akira gang.", source_of_account="news"),
+        _victim("Nestle", 0.9, "Nestle confirmed that the hackers who claimed the attack had copied employee files.", source_of_account="news")]}
+    got = _named(extract.validate(out, doc))
+    assert got["Globex Inc"].reject_reason == "attacker_claim_only" and got["Nestle"].accepted
+
+
+def test_headline_cannot_be_matched_by_a_fragment_or_name_an_english_organisation_on_its_own():
+    out = {"is_incident_report": True, "incidents": [_victim("Acme", 0.9, "breached")]}
+    assert not _named(extract.validate(out, "Nothing here.", "Acme breached"))["Acme"].accepted
+    out = {"is_incident_report": True, "incidents": [_victim("Initech", 0.8, "The retailer said customer records were copied.")]}
+    got = _named(extract.validate(out, "The retailer said customer records were copied.", "Initech denies it was breached"))
+    assert got["Initech"].reject_reason == "subject_not_named"
+    out = {"is_incident_report": True, "incidents": [_victim("日本郵便", 0.6, "同社は顧客情報が閲覧可能な状態だったと発表した。")]}
+    got = _named(extract.validate(out, "同社は顧客情報が閲覧可能な状態だったと発表した。", "法人顧客向けサイトで顧客情報が閲覧可能に - 日本郵便"))
+    assert got["日本郵便"].accepted
+
+
+def test_names_that_end_in_a_common_noun_are_still_names():
+    for n in ("Minneapolis Public Schools", "Palo Alto Networks", "University Hospitals", "NHS Providers", "eBay Inc",
+              "iRobot Corp", "de Volksbank", "Unknown Worlds Entertainment"):
+        assert not extract.not_a_name(n), n
+    assert extract.not_a_name("Several credit unions") and extract.not_a_name("an unnamed hospital")
+    assert extract._confidence(10 ** 400) is None

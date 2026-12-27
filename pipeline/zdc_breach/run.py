@@ -31,7 +31,7 @@ from zdc_kev import db as runs_db
 from . import (confidence, cve_agent_load, cve_extract, db, doc_kind, evals, extract, http, linkage_db, reconcile, resolve, sources_actors, sources_leak, sources_media,
                sources_news, sources_reg, sources_size, sources_wa_site, thumbs)
 from .fx import Fx
-from .llm import MODEL, BudgetExceeded, OpenRouter
+from .llm import MODEL, BudgetExceeded, client_from_env
 from .normalize import norm_country, norm_domain
 
 PIPELINE = "breach"
@@ -770,15 +770,27 @@ def run_feed(ctx, cur, feed: sources_news.Feed) -> dict:
     return {"items": len(items), "relevant": len(rel), **counts, "documents": extracted}
 
 
+READER_DOWN_AFTER = 3     # service failures in a row before a run stops calling the model
+
+
 def run_extraction(ctx, conn) -> dict:
-    """The backlog: every stored document from the last 21 days without an extraction by the
-    current extractor version, newest first, up to --max-docs. A document whose call failed
-    twice is left alone (and counted), so a pathological article cannot drain the budget.
+    """The backlog, newest first, up to --max-docs: every stored document NO extractor has read,
+    whatever its age, plus documents of the last 21 days not yet read under the current prompt
+    (extract.BACKLOG_WHERE). A document the model failed on twice (refusal, cut-off, not JSON) is left
+    alone (and counted), so a pathological article cannot drain the budget. A failure of the SERVICE
+    never writes a document off: after READER_DOWN_AFTER such failures in a row the run stops reading
+    and the documents wait; documents with fewer failed calls are taken first, so one that keeps
+    failing cannot sit at the head of the queue and block the rest (advisor review, ADR 0013).
+
+    NO AGE LIMIT ON AN UNREAD DOCUMENT (ADR 0013). Until 2026-12 the backlog was the last 21 days
+    only, so an article that waited longer than that for a reader was never read at all: 1,934 of
+    the 2,751 unread on 2026-12-27 had already aged out. The 21 days now bound only RE-reading
+    under a new prompt, which is a choice; reading a document for the first time is not.
 
     ONE TRANSACTION PER DOCUMENT. The spend of every call must be on record the moment it is
     made: if the job dies at document 30, the 29 calls before it still count toward the cap."""
     if ctx.llm is None:
-        return {"skipped": "no LLM key"}
+        return {"skipped": getattr(ctx.args, "llm_off_reason", None) or "no LLM key"}
     ext_id, ext_ja = extractor_id(MODEL), extractor_id(MODEL, "ja")
     ph = extract.prompt_hash(MODEL)
     with conn.transaction(), conn.cursor() as cur:
@@ -789,12 +801,10 @@ def run_extraction(ctx, conn) -> dict:
                            on conflict (extractor_id) do nothing""", (eid, MODEL, ph, extract.SCHEMA_VERSION, note))
         cur.execute("""select d.doc_sha256, d.source_id, d.url, d.title, d.published_at, d.text, d.source_record_id
                          from breach_raw.documents d
-                        where d.captured_at > now() - interval '21 days'
-                          and not exists (select 1 from breach_core.extractions e
-                                           where e.doc_sha256 = d.doc_sha256 and e.extractor_id in (%s, %s))
-                          and (select count(*) from breach_core.llm_calls c
-                                where c.doc_sha256 = d.doc_sha256 and c.prompt_hash = %s and not c.ok) < 2
-                        order by d.captured_at desc limit %s""", (ext_id, ext_ja, ph, ctx.args.max_docs))
+                        where """ + extract.BACKLOG_WHERE + """
+                        order by (select count(*) from breach_core.llm_calls c
+                                   where c.doc_sha256 = d.doc_sha256 and c.prompt_hash = %(ph)s and not c.ok),
+                                 d.captured_at desc limit %(n)s""", {"ph": ph, "n": ctx.args.max_docs})
         todo = cur.fetchall()
     done = 0
     for sha, source_id, url, title, published, text, rid in todo:
@@ -816,14 +826,14 @@ def run_extraction(ctx, conn) -> dict:
             pass
         if ctx.report["llm"]["budget_stopped"]:
             break
+        if ctx.report["llm"].get("service_failures_in_a_row", 0) >= READER_DOWN_AFTER:
+            ctx.report["llm"]["reader_down"] = True
+            break
         if datetime.now(timezone.utc) > getattr(ctx, "deadline", datetime.max.replace(tzinfo=timezone.utc)):
             ctx.report["llm"]["deadline_stopped"] = True
             break
     with conn.cursor() as cur:
-        cur.execute("""select count(*) from breach_raw.documents d where d.captured_at > now() - interval '21 days'
-                         and not exists (select 1 from breach_core.extractions e where e.doc_sha256 = d.doc_sha256
-                                                                                 and e.extractor_id in (%s, %s))""",
-                    (ext_id, ext_ja))
+        cur.execute("select count(*) from breach_raw.documents d where " + extract.BACKLOG_WHERE, {"ph": ph})
         left = cur.fetchone()[0]
     return {"extracted": done, "backlog_left": left}
 
@@ -919,10 +929,28 @@ def extract_doc(ctx, cur, sha, text, url, title, *, forced_incident=None, forced
     ctx.report["llm"]["docs"] += 1
     ctx.report["llm"]["calls_ok" if res.ok else "calls_failed"] += 1
     ctx.report["llm"]["cost_usd"] = round(ctx.report["llm"]["cost_usd"] + res.cost_usd, 6)
+    service = not res.ok and not re.match(extract.CONTENT_FAILURE, res.error or "")
+    ctx.report["llm"]["service_failures_in_a_row"] = ctx.report["llm"].get("service_failures_in_a_row", 0) + 1 if service else 0
     if not res.ok:
-        return 0   # no extraction row: the backlog retries it once more
-    return file_output(ctx, cur, sha, text, res.data, ext_id, call_id=call_id, published=published,
-                       source_id=source_id, forced_incident=forced_incident, forced_basis=forced_basis, title=title)
+        return 0   # no extraction row: the backlog retries it (extract.BACKLOG_WHERE says how often)
+    # FILING IS ITS OWN SAVEPOINT (advisor review, ADR 0013). The call above is paid for and must stay on
+    # record whatever happens next; an exception here used to roll it back, end the run before its checks,
+    # and - the queue being ordered - meet the same document again an hour later. The document is marked
+    # as read-and-failed so it is not paid for again, and ONLY the exception's type is logged: a Postgres
+    # constraint error quotes the failing row, which is an organisation's name, and this log is public.
+    try:
+        with cur.connection.transaction():
+            return file_output(ctx, cur, sha, text, res.data, ext_id, call_id=call_id, published=published,
+                               source_id=source_id, forced_incident=forced_incident, forced_basis=forced_basis,
+                               title=title)
+    except Exception as e:  # noqa: BLE001 - recorded on the document and counted; see above
+        log.warning("filing failed: %s", type(e).__name__)
+        ctx.report["llm"]["filing_failed"] = ctx.report["llm"].get("filing_failed", 0) + 1
+        cur.execute("""insert into breach_core.extractions (doc_sha256, extractor_id, output, ok, error, call_id)
+                       values (%s,%s,%s,false,%s,%s) on conflict (doc_sha256, extractor_id) do nothing""",
+                    (sha, ext_id, json.dumps(res.data) if res.data is not None else None,
+                     f"filing failed: {type(e).__name__}", call_id))
+        return 0
 
 
 def file_output(ctx, cur, sha, text, output, ext_id, *, call_id=None, published=None, source_id=None,
@@ -945,7 +973,7 @@ def file_output(ctx, cur, sha, text, output, ext_id, *, call_id=None, published=
         title = r[0] if r else None
     kind = doc_kind.classify(title, output)
     rep = ctx.report.setdefault("follow_ups", {"attached": 0, "held_for_review": 0})
-    for ei in extract.validate(output, text):
+    for ei in extract.validate(output, text, title):
         basis = forced_basis or ei.basis
         ev = next((date.fromisoformat(c.value) for c in ei.candidates
                    if c.accepted and c.field == "event_date" and len(str(c.value)) == 10), None)
@@ -1021,7 +1049,7 @@ def file_candidate(ctx, cur, inc, c: extract.Candidate, basis, source_id, sha, e
     value_num = value_text = None
     unit = extract.UNIT_FOR.get(c.field, "none")
     money = {}
-    if c.field in extract.UNIT_FOR:
+    if c.field in extract.UNIT_FOR or c.field == "victim":
         try:
             value_num = Decimal(str(c.value))
         except Exception:
@@ -1161,7 +1189,7 @@ def run(conn, args, getter=http.get, llm=None, fx=None) -> dict:
     except _DryRun:
         pass
     ctx.report["evals"] = [dataclasses.asdict(r) for r in results]
-    ok = not any(r.severity == "ERROR" and not r.passed for r in results)
+    ok = not any(r.severity == evals.ERROR and not r.passed for r in results)
     ctx.report["ok"] = ok
     if not args.dry_run:
         runs_db.finish_run(conn, run_id, ok=ok,
@@ -1274,7 +1302,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="zdc-breach")
     ap.add_argument("--sources", default="")
     ap.add_argument("--force", action="store_true", help="ignore per-source cadence")
-    ap.add_argument("--max-docs", type=int, default=15)
+    ap.add_argument("--max-docs", type=int, default=40)
     ap.add_argument("--deadline-minutes", type=float, default=15,
                     help="stop starting new sources or documents after this long; the next run continues")
     ap.add_argument("--sec-days", type=int, default=3)
@@ -1312,16 +1340,15 @@ def main(argv=None) -> int:
                 fh.write(text)
         print(text)
         return 0 if all(v.get("ok") for v in res.values()) else 1
-    llm = None
-    # OpenRouter extraction is OFF unless BREACH_LLM=openrouter (owner, 2026-10-14: fill the data
-    # with Claude subagents for now - zdc_breach.agent_load - and bring OpenRouter back later).
-    if not args.no_llm and os.environ.get("BREACH_LLM", "") == "openrouter":
-        key = os.environ.get("OPENROUTER_API_KEY", "")
-        if key:
-            with conn.cursor() as cur:
-                m, d = db.llm_spend(cur)
-            conn.rollback()
-            llm = OpenRouter(key, m, d)
+    # The reader is chosen by BREACH_LLM (llm.client_from_env): "anthropic" since ADR 0013, or
+    # "openrouter". With neither, or without the key, the run collects and reads nothing, says so
+    # in report.extraction, and evals.extraction_backlog fails it once articles sit unread.
+    llm, args.llm_off_reason = None, "--no-llm"
+    if not args.no_llm:
+        with conn.cursor() as cur:
+            m, d = db.llm_spend(cur)
+        conn.rollback()
+        llm, args.llm_off_reason = client_from_env(m, d)
     report = run(conn, args, llm=llm)
     text = json.dumps(report, indent=2, default=str)
     if args.report:

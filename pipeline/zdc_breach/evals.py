@@ -131,6 +131,73 @@ def budget(report) -> EvalResult:
                       if not stopped else f"extraction stopped: {stopped}", {"llm": report["llm"]})
 
 
+BACKLOG_STALE_H = 48
+
+
+def extraction_backlog(cur, report=None) -> EvalResult:
+    """Collected is not read. From 2026-10-21 to 2026-12-27 the feeds stored 2,751 articles, no
+    model read one, no company was named from the news, and every hourly run recorded ok: the
+    reader was switched off and nothing measured what it left behind (ADR 0013).
+
+    This counts the documents still due a reader (extract.BACKLOG_WHERE, the definition the
+    backlog itself works from) that were captured more than BACKLOG_STALE_H hours ago. It reads the
+    DATABASE, not this run's report, so it fires the same whether the reader is off, out of budget
+    or simply too slow. 48 hours: the hourly run reads --max-docs (40) documents, so a working
+    reader is never more than an hour or two behind; two days is a reader that has stopped.
+
+    WHAT FAILS THE RUN, AND WHAT IS ONLY REPORTED (advisor review, ADR 0013):
+      - a document NO main extractor has ever read, waiting more than 48 h: ERROR;
+      - a reader that was called this run and failed every call: ERROR, whatever the backlog says -
+        a dead key must not read as "nothing waiting";
+      - documents due a RE-read under a new prompt: reported. A prompt edit makes three weeks of
+        already-read documents due at once, and an alarm that fires on every prompt edit is one
+        nobody reads;
+      - documents the model failed on twice: reported, they are not waiting."""
+    from . import extract            # the prompt hash of the model in use; llm.MODEL decides it
+    from .llm import MODEL
+    ph = extract.prompt_hash(MODEL)
+    cur.execute("select count(*),"
+                "       count(*) filter (where d.captured_at < now() - make_interval(hours => %(h)s) and " + extract.NEVER_READ + "),"
+                "       count(*) filter (where not (" + extract.NEVER_READ + ")),"
+                "       min(d.captured_at) filter (where " + extract.NEVER_READ + ")"
+                "  from breach_raw.documents d where " + extract.BACKLOG_WHERE,
+                {"ph": ph, "h": BACKLOG_STALE_H})
+    due, stale, reread, oldest = cur.fetchone()
+    # from the failed calls outward: the other direction evaluates a count for every stored document
+    cur.execute("""select count(*) from (
+                     select c.doc_sha256 from breach_core.llm_calls c
+                      where c.prompt_hash = %(ph)s and not c.ok and c.error ~ %(cf)s and c.doc_sha256 is not null
+                      group by 1 having count(*) >= 2) f
+                    join breach_raw.documents d using (doc_sha256)
+                   where """ + extract.NEVER_READ, {"ph": ph, "cf": extract.CONTENT_FAILURE})
+    given_up = cur.fetchone()[0]
+    cur.execute("select max(created_at) from breach_core.extractions where ok")
+    last = cur.fetchone()[0]
+    llm = (report or {}).get("llm") or {}
+    dead = bool(llm.get("calls_failed")) and not llm.get("calls_ok")
+    why = ((report or {}).get("extraction") or {}).get("skipped")
+    if stale:
+        summary = (f"{stale} documents have waited more than {BACKLOG_STALE_H}h for a first reading "
+                   f"({due} due in all, oldest captured {oldest:%Y-%m-%d}); "
+                   + (f"last extraction {last:%Y-%m-%d %H:%M}Z" if last else "nothing was ever extracted"))
+    else:
+        summary = f"{due} documents due a reader, none unread for more than {BACKLOG_STALE_H}h"
+    if stale and why:
+        summary += f"; this run read nothing: {why}"
+    if dead:
+        summary += f"; THE READER FAILED EVERY CALL THIS RUN ({llm['calls_failed']} of {llm['calls_failed']})"
+    if reread:
+        summary += f"; {reread} of the due are re-reads under the current prompt"
+    if given_up:
+        summary += f"; {given_up} given up on after two answers the model could not complete"
+    if llm.get("filing_failed"):
+        summary += f"; {llm['filing_failed']} read but not filed this run (error recorded on the document)"
+    return EvalResult("extraction_backlog", ERROR, stale == 0 and not dead, summary,
+                      {"due": due, "stale": stale, "reread_due": reread, "given_up": given_up,
+                       "reader_failed_every_call": dead,
+                       "last_extraction": last.isoformat() if last else None})
+
+
 def public_rows_have_status(cur) -> EvalResult:
     """Owner decision 2026-10-14 (migration 0105): every victim is named, and every named row
     says how we know - filed, confirmed, reported, or only claimed by attackers. A row with no
@@ -387,7 +454,7 @@ def censoring(cur) -> EvalResult:
 def run_all(cur, ctx) -> list[EvalResult]:
     r = ctx.report
     return [sources_answered(r), leak_not_silently_empty(r), regulators_not_silently_empty(r),
-            wa_site_harvested(r), hhs_archive_collected(r), regulator_records_linked(cur), records_parse(r), quote_offsets_valid(ctx.new_quotes), budget(r),
+            wa_site_harvested(r), hhs_archive_collected(r), regulator_records_linked(cur), records_parse(r), quote_offsets_valid(ctx.new_quotes), budget(r), extraction_backlog(cur, r),
             public_rows_have_status(cur), victims_list_current(cur), linked_list_current(cur), linkage_clusters_valid(cur),
             cve_links_current(cur), cve_links_one_view(cur), cve_links_have_evidence(cur),
             no_machine_link_public_ungated(cur), cve_links_no_pii(cur), cve_links_held(cur),

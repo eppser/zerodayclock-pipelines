@@ -939,3 +939,303 @@ def test_wa_site_reads_every_page_once_then_stops_at_the_first_unchanged_page(co
     assert rep["sources"]["wa_ag"]["site"]["pages"] == 2 and len(asked) == 2
     rep = brun.run(conn, args(sources="wa_ag"), getter=two_pages, llm=None, fx=NoFx())
     assert rep["sources"]["wa_ag"]["site"]["pages"] == 1 and len(asked) == 3
+
+
+# ---- ADR 0013: an unread document is due whatever its age, and a run that leaves one waiting fails ----
+import hashlib as _hashlib  # noqa: E402
+
+from zdc_breach import evals as bevals  # noqa: E402
+from zdc_breach import extract as bextract  # noqa: E402
+
+ARTICLE = ("Acme Widgets said in a statement that attackers demanded a $2 million ransom, which the company "
+           "refused to pay. The attackers gained access through a phishing email sent to an employee in the "
+           "finance team last month. Reference {n}.")
+
+
+def add_doc(conn, n, *, age_days=0, source_id="news_hipaajournal", record=None):
+    text = ARTICLE.format(n=n)
+    sha = _hashlib.sha256(text.encode()).hexdigest()
+    with conn.cursor() as cur:
+        cur.execute("""insert into breach_raw.documents (doc_sha256, source_id, url, title, text, source_record_id, captured_at)
+                       values (%s, %s, %s, 'Acme Widgets statement', %s, %s, now() - make_interval(days => %s))""",
+                    (sha, source_id, f"https://example.com/{n}", text, record, age_days))
+    conn.commit()
+    return sha
+
+
+def backlog_eval(conn, report=None):
+    with conn.cursor() as cur:
+        return bevals.extraction_backlog(cur, report)
+
+
+EXTRACT_ONLY = dict(sources="extract")
+
+
+def test_a_document_nobody_read_is_extracted_whatever_its_age(conn):
+    # the 21-day window lost 1,934 of 2,751 articles in 2026: they aged out before a reader came
+    old, new = add_doc(conn, 1, age_days=60), add_doc(conn, 2)
+    fake = FakeLLM()
+    rep = brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=fake, fx=NoFx())
+    assert fake.calls == 2 and rep["extraction"]["backlog_left"] == 0
+    assert {r[0] for r in q(conn, "select doc_sha256 from breach_core.extractions")} == {old, new}
+    assert backlog_eval(conn).passed
+
+
+def test_run_with_no_reader_fails_once_documents_have_waited_two_days(conn):
+    add_doc(conn, 1, age_days=3)
+    rep = brun.run(conn, args(llm_off_reason="BREACH_LLM is not set to anthropic or openrouter", **EXTRACT_ONLY),
+                   getter=fake_get, llm=None, fx=NoFx())
+    e = next(x for x in rep["evals"] if x["name"] == "extraction_backlog")
+    assert not e["passed"] and e["severity"] == bevals.ERROR and not rep["ok"]
+    assert "BREACH_LLM is not set" in e["summary"] and e["detail"]["stale"] == 1
+    assert "Acme" not in json.dumps(rep["evals"])              # the report is public: counts only
+
+
+def test_fresh_documents_do_not_trip_the_backlog_alarm(conn):
+    # the alarm must be able to pass with work outstanding, or it is red every hour and nobody reads it
+    add_doc(conn, 1, age_days=1)
+    r = backlog_eval(conn)
+    assert r.passed and r.detail["due"] == 1 and r.detail["stale"] == 0
+
+
+class _Failing(FakeLLM):
+    """A reader whose every call fails with the given error text."""
+    def __init__(self, error):
+        super().__init__()
+        self.error = error
+
+    def json(self, system, user, **kw):
+        self.calls += 1
+        return llm_mod.LlmResult(False, None, "fake/model", "fake", 0, 0, 0.0, 5, self.error)
+
+
+def _backlog_of(rep):
+    return next(x for x in rep["evals"] if x["name"] == "extraction_backlog")
+
+
+def test_dead_reader_never_writes_documents_off_and_never_reads_as_caught_up(conn):
+    # advisor review: with service failures counted toward give-up, a revoked key drained the whole
+    # backlog into "given up" at 40 an hour and the alarm then passed with nothing read
+    for n in range(6):
+        add_doc(conn, n, age_days=3)
+    fake = _Failing("authentication failed (HTTP 401)")
+    for _ in range(4):
+        rep = brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=fake, fx=NoFx())
+        e = _backlog_of(rep)
+        assert not rep["ok"] and not e["passed"] and e["detail"]["reader_failed_every_call"]
+        assert e["detail"]["given_up"] == 0 and e["detail"]["stale"] == 6     # all six still waiting
+        assert rep["llm"]["reader_down"]
+    assert fake.calls == 4 * brun.READER_DOWN_AFTER                           # it stops asking, each run
+    # every document was tried before any was tried a third time: none sits at the head of the queue
+    assert q(conn, "select count(distinct doc_sha256) from breach_core.llm_calls")[0][0] == 6
+    good = FakeLLM()
+    rep = brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=good, fx=NoFx())
+    assert good.calls == 6 and rep["ok"] and _backlog_of(rep)["passed"]       # and recovers by itself
+
+
+def test_reader_failing_every_call_fails_the_run_even_with_nothing_old_waiting(conn):
+    add_doc(conn, 1, age_days=0)
+    rep = brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=_Failing("HTTP 500: overloaded"), fx=NoFx())
+    e = _backlog_of(rep)
+    assert e["detail"]["stale"] == 0 and not e["passed"] and "FAILED EVERY CALL" in e["summary"]
+
+
+def test_document_the_model_cannot_answer_is_given_up_after_two_tries(conn):
+    add_doc(conn, 1, age_days=3)
+    fake = _Failing("stopped: refusal")
+    for _ in range(4):
+        brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=fake, fx=NoFx())
+    assert fake.calls == 2                                     # not retried forever
+    r = backlog_eval(conn)
+    assert r.detail["given_up"] == 1 and r.detail["due"] == 0 and r.passed and "given up" in r.summary
+
+
+def test_filing_error_keeps_the_spend_finishes_the_run_and_is_not_paid_for_twice(conn, monkeypatch, caplog):
+    # advisor review: an exception while filing rolled the call's cost back, ended the run before its
+    # checks and met the same document again an hour later; a Postgres error also quotes the failing row
+    add_doc(conn, 1, age_days=0)
+    add_doc(conn, 2, age_days=1)
+    real = brun.file_output
+
+    def boom(ctx, cur, sha, text, *a, **kw):
+        if "Reference 1." in text:
+            raise RuntimeError("Failing row contains (Acme Widgets, secret quote)")
+        return real(ctx, cur, sha, text, *a, **kw)
+
+    monkeypatch.setattr(brun, "file_output", boom)
+    fake = FakeLLM()
+    with caplog.at_level("WARNING"):
+        rep = brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=fake, fx=NoFx())
+    assert fake.calls == 2 and rep["llm"]["filing_failed"] == 1 and "evals" in rep
+    assert q(conn, "select count(*) from breach_core.llm_calls")[0][0] == 2            # both calls on record
+    assert q(conn, "select count(*), count(*) filter (where ok) from breach_core.extractions")[0] == (2, 1)
+    assert "Acme" not in caplog.text and "Acme" not in json.dumps(rep["evals"])
+    again = FakeLLM()
+    brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=again, fx=NoFx())
+    assert again.calls == 0
+
+
+def test_document_with_only_a_cve_pass_reading_is_still_due_at_any_age(conn):
+    sha = add_doc(conn, 1, age_days=60)
+    with conn.cursor() as cur:
+        cur.execute("""insert into breach_core.extractor_versions (extractor_id, kind, model_id, prompt_hash, schema_hash, active)
+                       values ('llm:cve-reader@1111111111111111', 'llm', 'm', '1111111111111111', 'breach-cve-v1', false)""")
+        cur.execute("""insert into breach_core.extractions (doc_sha256, extractor_id, output, ok)
+                       values (%s, 'llm:cve-reader@1111111111111111', '{}', true)""", (sha,))
+    conn.commit()
+    fake = FakeLLM()
+    brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=fake, fx=NoFx())
+    assert fake.calls == 1
+
+
+def test_rereads_under_a_new_prompt_are_reported_and_do_not_fail_the_run(conn):
+    # a prompt edit makes up to three weeks of already-read documents due at once
+    sha = add_doc(conn, 1, age_days=5)
+    with conn.cursor() as cur:
+        cur.execute("""insert into breach_core.extractor_versions (extractor_id, kind, model_id, prompt_hash, schema_hash, active)
+                       values ('llm:old-model@0000000000000000', 'llm', 'old-model', '0000000000000000', 'old', false)""")
+        cur.execute("""insert into breach_core.extractions (doc_sha256, extractor_id, output, ok)
+                       values (%s, 'llm:old-model@0000000000000000', '{"is_incident_report": false, "incidents": []}', true)""", (sha,))
+    conn.commit()
+    r = backlog_eval(conn)
+    assert r.passed and r.detail == {**r.detail, "due": 1, "stale": 0, "reread_due": 1}
+
+
+def test_agent_filing_under_another_model_is_read_again_known_limit(conn):
+    # the prompt hash carries the model name (extract.BACKLOG_WHERE, KNOWN LIMIT): pinned so a change is noticed
+    sha = add_doc(conn, 1, age_days=1)
+    ph = bextract.prompt_hash("some-other-model")
+    with conn.cursor() as cur:
+        cur.execute("""insert into breach_core.extractor_versions (extractor_id, kind, model_id, prompt_hash, schema_hash, active)
+                       values ('agent:some-other-model@x', 'llm', 'some-other-model', %s, %s, false)""", (ph, bextract.SCHEMA_VERSION))
+        cur.execute("""insert into breach_core.extractions (doc_sha256, extractor_id, output, ok)
+                       values (%s, 'agent:some-other-model@x', '{"is_incident_report": false, "incidents": []}', true)""", (sha,))
+    conn.commit()
+    fake = FakeLLM()
+    brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=fake, fx=NoFx())
+    assert fake.calls == 1
+
+
+def test_sec_filing_with_an_incident_is_due(conn):
+    sha = add_doc(conn, 1, age_days=1, source_id="sec_8k", record="0000000000-26-000002")
+    with conn.cursor() as cur:
+        cur.execute("insert into breach_core.organizations (display_name, norm_name) values ('Acme Widgets', 'acme widgets') returning org_id")
+        cur.execute("insert into breach_core.incidents (org_id, first_public_date) values (%s, current_date) returning incident_id", (cur.fetchone()[0],))
+        cur.execute("""insert into breach_core.incident_sources (incident_id, source_id, source_record_id, match_method)
+                       values (%s, 'sec_8k', '0000000000-26-000002', 'new')""", (cur.fetchone()[0],))
+    conn.commit()
+    assert backlog_eval(conn).detail["due"] == 1
+
+
+def test_document_filed_by_the_agent_path_is_not_paid_for_again(conn):
+    # agent_load files under agent:<model>@<the same prompt hash>; the API reader must not re-read it
+    sha = add_doc(conn, 1, age_days=1)
+    ph = bextract.prompt_hash(llm_mod.MODEL)
+    with conn.cursor() as cur:
+        cur.execute("""insert into breach_core.extractor_versions (extractor_id, kind, model_id, prompt_hash, schema_hash, active)
+                       values (%s, 'llm', %s, %s, %s, false)""",
+                    (f"agent:{llm_mod.MODEL}@{ph}", llm_mod.MODEL, ph, bextract.SCHEMA_VERSION))
+        cur.execute("""insert into breach_core.extractions (doc_sha256, extractor_id, output, ok)
+                       values (%s, %s, '{"is_incident_report": false, "incidents": []}', true)""",
+                    (sha, f"agent:{llm_mod.MODEL}@{ph}"))
+    conn.commit()
+    fake = FakeLLM()
+    brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=fake, fx=NoFx())
+    assert fake.calls == 0 and backlog_eval(conn).detail["due"] == 0
+
+
+def test_reread_under_a_new_prompt_stops_at_21_days(conn):
+    recent, aged = add_doc(conn, 1, age_days=5), add_doc(conn, 2, age_days=40)
+    with conn.cursor() as cur:
+        cur.execute("""insert into breach_core.extractor_versions (extractor_id, kind, model_id, prompt_hash, schema_hash, active)
+                       values ('llm:old-model@0000000000000000', 'llm', 'old-model', '0000000000000000', 'old', false)""")
+        for sha in (recent, aged):
+            cur.execute("""insert into breach_core.extractions (doc_sha256, extractor_id, output, ok)
+                           values (%s, 'llm:old-model@0000000000000000', '{"is_incident_report": false, "incidents": []}', true)""", (sha,))
+    conn.commit()
+    fake = FakeLLM()
+    brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=fake, fx=NoFx())
+    assert fake.calls == 1
+    assert q(conn, "select count(*) from breach_core.extractions where doc_sha256 = %s", aged)[0][0] == 1
+    assert q(conn, "select count(*) from breach_core.extractions where doc_sha256 = %s", recent)[0][0] == 2
+
+
+def test_sec_filing_without_an_incident_is_neither_read_nor_counted_as_waiting(conn):
+    add_doc(conn, 1, age_days=5, source_id="sec_8k", record="0000000000-26-000001")
+    fake = FakeLLM()
+    brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=fake, fx=NoFx())
+    assert fake.calls == 0 and backlog_eval(conn).passed
+
+
+def test_backlog_is_read_newest_first_and_the_rest_is_reported(conn):
+    for n in range(5):
+        add_doc(conn, n, age_days=n)
+    fake = FakeLLM()
+    rep = brun.run(conn, args(max_docs=2, **EXTRACT_ONLY), getter=fake_get, llm=fake, fx=NoFx())
+    assert fake.calls == 2 and rep["extraction"]["backlog_left"] == 3
+    read = {r[0] for r in q(conn, """select d.url from breach_core.extractions e join breach_raw.documents d using (doc_sha256)""")}
+    assert read == {"https://example.com/0", "https://example.com/1"}
+    assert not rep["ok"]        # documents 3 and 4 days old are still waiting
+
+
+# ---- ADR 0013, owner decision 2026-12-27: named in the press at 60% or more, listed once the reader is approved ----
+class _Naming(FakeLLM):
+    """A v5 answer for the ARTICLE fixture: one organisation, a confidence and the sentence that says so."""
+    def __init__(self, confidence, quote=None):
+        super().__init__()
+        self.confidence, self.quote = confidence, quote
+
+    def json(self, system, user, **kw):
+        self.calls += 1
+        q = self.quote or "Acme Widgets said in a statement that attackers demanded a $2 million ransom, which the company refused to pay."
+        data = {"is_incident_report": True, "incidents": [{"organization": "Acme Widgets", "confidence": self.confidence,
+                "victim_quote": q, "source_of_account": "news", "facts": []}]}
+        return llm_mod.LlmResult(True, data, "fake/model", "fake", 100, 50, 0.0001, 5, None)
+
+
+def _names_victims(conn):
+    with conn.cursor() as cur:
+        cur.execute("""update breach_core.extractor_versions set gold = '{"victim": {"test": true}}', active = true,
+                              active_fields = '{victim}' where kind = 'llm'""")
+    conn.commit()
+
+
+def _listed(conn):
+    return q(conn, "select organization, status from public.breach_incidents where organization = 'Acme Widgets'")
+
+
+def test_press_victim_at_sixty_percent_is_listed_once_the_reader_names_victims(conn):
+    add_doc(conn, 1)
+    brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=_Naming(0.6), fx=NoFx())
+    [(v, acc)] = q(conn, "select value_num, accepted from breach_core.claims where field = 'victim'")
+    assert float(v) == 0.6 and acc
+    assert _listed(conn) == []                                  # the reader's naming is not approved yet
+    _names_victims(conn)
+    [(org, status)] = _listed(conn)
+    assert status == "reported_in_press"                        # never "confirmed": an article confirms nothing
+    assert q(conn, "select count(*) from breach_core.incident_facts f join breach_core.incidents i using (incident_id) "
+                   "where f.people_affected is not null") == [(0,)]
+
+
+def test_press_victim_below_sixty_percent_creates_nothing(conn):
+    add_doc(conn, 1)
+    brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=_Naming(0.5), fx=NoFx())
+    assert q(conn, "select count(*) from breach_core.incidents") == [(0,)]
+    assert q(conn, "select count(*) from breach_core.organizations") == [(0,)]
+    assert q(conn, "select count(*) from breach_core.extractions where ok") == [(1,)]     # read, and not read again
+
+
+def test_press_victim_whose_sentence_is_not_in_the_article_stays_hidden(conn):
+    add_doc(conn, 1)
+    brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=_Naming(0.9, "Acme Widgets confirmed a breach of its servers."), fx=NoFx())
+    _names_victims(conn)
+    assert q(conn, "select accepted, reject_reason from breach_core.claims where field = 'victim'") == [(False, "quote_not_in_document")]
+    assert _listed(conn) == []
+
+
+def test_an_accepted_naming_below_the_bar_cannot_be_stored(conn):
+    add_doc(conn, 1)
+    brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=_Naming(0.6), fx=NoFx())
+    with pytest.raises(Exception), conn.cursor() as cur:
+        cur.execute("update breach_core.claims set value_num = 0.5 where field = 'victim'")
+    conn.rollback()
