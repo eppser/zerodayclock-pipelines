@@ -1381,6 +1381,20 @@ def test_the_activated_reader_is_the_one_the_workflow_runs():
     assert f"BREACH_LLM_MODEL: {model}" in w and "BREACH_LLM: openrouter" in w
 
 
+def test_the_hourly_run_rereads_the_archive_and_the_backfills_do_not():
+    # owner decision 2026-12-27 (ADR 0013): without these flags the run falls back to 21 days and 40 documents
+    import pathlib
+    wf = pathlib.Path(__file__).resolve().parents[2] / "public-pipelines/workflows/breach-pipeline.yml"
+    if not wf.exists():
+        pytest.skip("the public mirror carries the pipeline only")
+    w = wf.read_text()
+    *backfills, normal = [c.split("--report")[0] for c in w.split("python -m zdc_breach.run ")[1:]]
+    assert "--deadline-minutes 32" in normal and len(backfills) == 2
+    assert "--reread-days 36500" in normal and "--max-docs 250" in normal
+    assert not any("--reread-days" in b or "--max-docs" in b for b in backfills)
+    assert "BREACH_LLM_DAILY_CAP_USD: '8'" in w                 # at 1.6 a catch-up day would stop first readings
+
+
 def test_a_sentence_that_only_reports_the_attackers_claim_names_nobody():
     # advisor review 3: the model called the account "news" and the sentence was the gang's own post
     doc = "Globex Inc was allegedly breached, according to a post on a leak site by the Akira gang. Nestle confirmed that the hackers who claimed the attack had copied employee files."

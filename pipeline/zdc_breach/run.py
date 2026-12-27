@@ -775,7 +775,7 @@ READER_DOWN_AFTER = 3     # service failures in a row before a run stops calling
 
 def run_extraction(ctx, conn) -> dict:
     """The backlog, newest first, up to --max-docs: every stored document NO extractor has read,
-    whatever its age, plus documents of the last 21 days not yet read under the current prompt
+    whatever its age, plus documents of the last --reread-days not yet read under the current prompt
     (extract.BACKLOG_WHERE). A document the model failed on twice (refusal, cut-off, not JSON) is left
     alone (and counted), so a pathological article cannot drain the budget. A failure of the SERVICE
     never writes a document off: after READER_DOWN_AFTER such failures in a row the run stops reading
@@ -784,13 +784,14 @@ def run_extraction(ctx, conn) -> dict:
 
     NO AGE LIMIT ON AN UNREAD DOCUMENT (ADR 0013). Until 2026-12 the backlog was the last 21 days
     only, so an article that waited longer than that for a reader was never read at all: 1,934 of
-    the 2,751 unread on 2026-12-27 had already aged out. The 21 days now bound only RE-reading
+    the 2,751 unread on 2026-12-27 had already aged out. --reread-days bounds only RE-reading
     under a new prompt, which is a choice; reading a document for the first time is not.
 
-    ONE TRANSACTION PER DOCUMENT. The spend of every call must be on record the moment it is
+    ONE TRANSACTION PER DOCUMENT (run() commits before calling this, so each is a real one). The spend of every call must be on record the moment it is
     made: if the job dies at document 30, the 29 calls before it still count toward the cap."""
+    reread_days = getattr(ctx.args, "reread_days", extract.REREAD_DAYS)   # in the report: the eval counts with it
     if ctx.llm is None:
-        return {"skipped": getattr(ctx.args, "llm_off_reason", None) or "no LLM key"}
+        return {"skipped": getattr(ctx.args, "llm_off_reason", None) or "no LLM key", "reread_days": reread_days}
     ext_id, ext_ja = extractor_id(MODEL), extractor_id(MODEL, "ja")
     ph = extract.prompt_hash(MODEL)
     with conn.transaction(), conn.cursor() as cur:
@@ -802,12 +803,13 @@ def run_extraction(ctx, conn) -> dict:
         cur.execute("""select d.doc_sha256, d.source_id, d.url, d.title, d.published_at, d.text, d.source_record_id
                          from breach_raw.documents d
                         where """ + extract.BACKLOG_WHERE + """
-                        order by (select count(*) from breach_core.llm_calls c
+                        -- a first reading before any re-read, whatever went wrong with it before: behind a
+                        -- whole archive of re-reads an unread article with one failed call would wait two days
+                        -- and fail the run (2026-12-27: 783 re-reads stood in front of two unread articles)
+                        order by (case when """ + extract.NEVER_READ + """ then 0 else 1 end),
+                                 (select count(*) from breach_core.llm_calls c
                                    where c.doc_sha256 = d.doc_sha256 and c.prompt_hash = %(ph)s and not c.ok),
-                                 -- a first reading before any re-read: after a prompt change 783 re-reads stood
-                                 -- in front of two articles nobody had read, and the run was red for it
-                                 (case when """ + extract.NEVER_READ + """ then 0 else 1 end),
-                                 d.captured_at desc limit %(n)s""", {"ph": ph, "n": ctx.args.max_docs})
+                                 d.captured_at desc limit %(n)s""", {"ph": ph, "rd": reread_days, "n": ctx.args.max_docs})
         todo = cur.fetchall()
     done = 0
     for sha, source_id, url, title, published, text, rid in todo:
@@ -836,9 +838,10 @@ def run_extraction(ctx, conn) -> dict:
             ctx.report["llm"]["deadline_stopped"] = True
             break
     with conn.cursor() as cur:
-        cur.execute("select count(*) from breach_raw.documents d where " + extract.BACKLOG_WHERE, {"ph": ph})
+        cur.execute("select count(*) from breach_raw.documents d where " + extract.BACKLOG_WHERE,
+                    {"ph": ph, "rd": reread_days})
         left = cur.fetchone()[0]
-    return {"extracted": done, "backlog_left": left}
+    return {"extracted": done, "backlog_left": left, "reread_days": reread_days}
 
 
 # The ONLY filer of CVE-pass output (RULING verify-B1): attach-only, never an organisation or an incident.
@@ -969,6 +972,12 @@ def file_output(ctx, cur, sha, text, output, ext_id, *, call_id=None, published=
                    values (%s,%s,%s,true,null,%s) returning extraction_id""",
                 (sha, ext_id, json.dumps(output) if output is not None else None, call_id))
     extraction_id = cur.fetchone()[0]
+    if published is None:
+        # an article with no publication date is dated by when it was collected, never by when it was
+        # read: a re-read of the archive would otherwise date a two-year-old article today
+        cur.execute("select captured_at from breach_raw.documents where doc_sha256 = %s", (sha,))
+        r = cur.fetchone()
+        published = r[0] if r else None
     as_of = (published or datetime.now(timezone.utc)).date()
     if title is None:
         cur.execute("select title from breach_raw.documents where doc_sha256 = %s", (sha,))
@@ -1153,8 +1162,17 @@ def run(conn, args, getter=http.get, llm=None, fx=None) -> dict:
                 with conn.transaction(), conn.cursor() as cur:
                     db.mark_source(cur, source_id, False, error_label(e))
     if not args.sources or "extract" in wanted:
+        # Close the transaction the sources left open (due() reads outside one), or every
+        # conn.transaction() below is only a savepoint and a crash or a job timeout at article 200 loses
+        # the 199 readings before it AND the record of what they cost (advisor review, ADR 0013).
+        if not args.dry_run:
+            conn.commit()
         ctx.report["extraction"] = run_extraction(ctx, conn)
+        if not args.dry_run:
+            conn.commit()
         ctx.report["cve_extraction"] = run_cve_extraction(ctx, conn)
+        if not args.dry_run:
+            conn.commit()
     # Record linkage (0134, ADR 0008): only when a method is active; its own transaction, so a
     # failure here leaves the previous clusters in place and never stops the list rebuild. The
     # writes are batched under statement_timeout / lock_timeout (linkage_db).
@@ -1325,6 +1343,8 @@ def _main(argv=None) -> int:
     ap.add_argument("--sources", default="")
     ap.add_argument("--force", action="store_true", help="ignore per-source cadence")
     ap.add_argument("--max-docs", type=int, default=40)
+    ap.add_argument("--reread-days", type=int, default=extract.REREAD_DAYS,
+                    help="re-read documents captured this many days back if not yet read under the current prompt")
     ap.add_argument("--deadline-minutes", type=float, default=15,
                     help="stop starting new sources or documents after this long; the next run continues")
     ap.add_argument("--sec-days", type=int, default=3)

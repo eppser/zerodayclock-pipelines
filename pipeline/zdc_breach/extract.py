@@ -128,9 +128,11 @@ def prompt_hash(model: str) -> str:
 # WHICH DOCUMENTS STILL NEED A READER. One definition, used by the hourly backlog (run.run_extraction)
 # and by the check that fails a run when the backlog stops moving (evals.extraction_backlog), so the
 # alarm and the work it watches cannot disagree. Alias d = breach_raw.documents; parameter %(ph)s is
-# the current prompt hash.
+# the current prompt hash, %(rd)s the re-read window in days.
 #   - never read by ANY extractor version: due whatever its age;
-#   - read, but not under the current prompt: due for 21 days after capture (a re-read is a choice);
+#   - read, but not under the current prompt: due for %(rd)s days after capture (a re-read is a choice).
+#     REREAD_DAYS is the default; the hourly workflow passes --reread-days 36500, the whole archive
+#     (owner decision 2026-12-27, ADR 0013);
 #   - "under the current prompt" counts every extractor version carrying that prompt hash, so a
 #     document the Claude-subagent path (agent_load) already filed is not paid for again by the API;
 #   - two CONTENT failures under this prompt (the model answered, but with a refusal, a cut-off or
@@ -144,6 +146,7 @@ def prompt_hash(model: str) -> str:
 # KNOWN LIMIT: the prompt hash includes the model name, so "already read under this prompt" holds
 # across the agent and API paths only when both use the same model (today: claude-haiku-5-5).
 CONTENT_FAILURE = "^(stopped: |unparseable)"          # llm.py writes these two prefixes, nothing else does
+REREAD_DAYS = 21
 NEVER_READ = """
     not exists (select 1 from breach_core.extractions e
                   join breach_core.extractor_versions x on x.extractor_id = e.extractor_id
@@ -156,7 +159,7 @@ FAILED_CALLS = """
 """
 BACKLOG_WHERE = """
     (""" + NEVER_READ + """
-     or (d.captured_at > now() - interval '21 days'
+     or (d.captured_at > now() - make_interval(days => %(rd)s)
          and not exists (select 1 from breach_core.extractions e
                            join breach_core.extractor_versions x on x.extractor_id = e.extractor_id
                           where e.doc_sha256 = d.doc_sha256 and x.prompt_hash = %(ph)s)))

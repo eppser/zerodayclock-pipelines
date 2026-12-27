@@ -1034,7 +1034,8 @@ def test_dead_reader_never_writes_documents_off_and_never_reads_as_caught_up(con
 
 
 def test_reader_failing_every_call_fails_the_run_even_with_nothing_old_waiting(conn):
-    add_doc(conn, 1, age_days=0)
+    for n in range(3):
+        add_doc(conn, n, age_days=0)
     rep = brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=_Failing("HTTP 500: overloaded"), fx=NoFx())
     e = _backlog_of(rep)
     assert e["detail"]["stale"] == 0 and not e["passed"] and "FAILED EVERY CALL" in e["summary"]
@@ -1263,3 +1264,95 @@ def test_a_first_reading_comes_before_any_reread(conn):
     conn.commit()
     brun.run(conn, args(max_docs=1, **EXTRACT_ONLY), getter=fake_get, llm=FakeLLM(), fx=NoFx())
     assert q(conn, "select doc_sha256 from breach_core.extractions where extractor_id like 'llm:%%'") == [(old,)]
+
+
+# ---- ADR 0013, owner decision 2026-12-27: the archive is re-read under the current prompt (--reread-days) ----
+def _read_under_another_prompt(conn, *shas):
+    with conn.cursor() as cur:
+        cur.execute("""insert into breach_core.extractor_versions (extractor_id, kind, model_id, prompt_hash, schema_hash, active)
+                       values ('agent:old-model@0000000000000000', 'llm', 'old-model', '0000000000000000', 'old', false)""")
+        for sha in shas:
+            cur.execute("""insert into breach_core.extractions (doc_sha256, extractor_id, output, ok)
+                           values (%s, 'agent:old-model@0000000000000000', '{"is_incident_report": false, "incidents": []}', true)""", (sha,))
+    conn.commit()
+
+
+def _read_by_the_run(conn):
+    return {r[0] for r in q(conn, "select doc_sha256 from breach_core.extractions where extractor_id like 'llm:%%'")}
+
+
+def test_an_aged_reread_is_due_only_with_the_wide_window(conn):
+    aged = add_doc(conn, 1, age_days=60)
+    _read_under_another_prompt(conn, aged)
+    fake = FakeLLM()
+    rep = brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=fake, fx=NoFx())
+    assert fake.calls == 0 and rep["extraction"]["backlog_left"] == 0 and rep["extraction"]["reread_days"] == 21
+    rep = brun.run(conn, args(reread_days=36500, **EXTRACT_ONLY), getter=fake_get, llm=fake, fx=NoFx())
+    assert fake.calls == 1 and _read_by_the_run(conn) == {aged} and rep["extraction"]["reread_days"] == 36500
+    brun.run(conn, args(reread_days=36500, **EXTRACT_ONLY), getter=fake_get, llm=fake, fx=NoFx())
+    assert fake.calls == 1                                      # once: the archive is not paid for every hour
+
+
+def test_a_first_reading_comes_before_the_archive(conn):
+    # the unread one is the OLDEST, so newest-first alone would take a re-read
+    rereads, unread = [add_doc(conn, n, age_days=30 + n) for n in (1, 2, 3)], add_doc(conn, 4, age_days=90)
+    _read_under_another_prompt(conn, *rereads)
+    rep = brun.run(conn, args(max_docs=1, reread_days=36500, **EXTRACT_ONLY), getter=fake_get, llm=FakeLLM(), fx=NoFx())
+    assert _read_by_the_run(conn) == {unread} and rep["extraction"]["backlog_left"] == 3
+
+
+def test_the_backlog_check_counts_with_the_window_the_run_used(conn):
+    _read_under_another_prompt(conn, *[add_doc(conn, n, age_days=60 + n) for n in range(3)])
+    rep = brun.run(conn, args(max_docs=1, reread_days=36500, **EXTRACT_ONLY), getter=fake_get, llm=FakeLLM(), fx=NoFx())
+    e = _backlog_of(rep)
+    assert e["detail"]["reread_due"] == rep["extraction"]["backlog_left"] == 2
+    assert e["passed"] and e["detail"]["stale"] == 0            # re-reads waiting never fail a run
+    assert backlog_eval(conn).detail["reread_due"] == 0         # no report: the default window
+
+
+def test_an_unread_article_with_a_failed_call_still_precedes_every_reread(conn):
+    # behind 10,000 re-reads with no failed call it would wait two days and fail the run
+    reread = add_doc(conn, 1)
+    unread = add_doc(conn, 2, age_days=30)
+    ph = bextract.prompt_hash(brun.MODEL)
+    with conn.cursor() as cur:
+        cur.execute("""insert into breach_core.extractor_versions (extractor_id, kind, model_id, prompt_hash, schema_hash, active)
+                       values ('agent:older@z', 'llm', 'older', 'older-hash', %s, false) on conflict do nothing""", (bextract.SCHEMA_VERSION,))
+        cur.execute("insert into breach_core.extractions (doc_sha256, extractor_id, output, ok) values (%s, 'agent:older@z', '{}', true)", (reread,))
+        cur.execute("""insert into breach_core.llm_calls (doc_sha256, model, prompt_hash, ok, error)
+                       values (%s, %s, %s, false, 'HTTP 503')""", (unread, brun.MODEL, ph))
+    conn.commit()
+    brun.run(conn, args(max_docs=1, reread_days=36500, **EXTRACT_ONLY), getter=fake_get, llm=FakeLLM(), fx=NoFx())
+    assert q(conn, "select doc_sha256 from breach_core.extractions where extractor_id like 'llm:%%'") == [(unread,)]
+
+
+class _CrashOnThird(FakeLLM):
+    def json(self, system, user, **kw):
+        if self.calls == 2:
+            raise ConnectionResetError("connection reset")
+        return super().json(system, user, **kw)
+
+
+def test_a_crash_mid_run_keeps_the_readings_before_it(conn):
+    # advisor review: due() opened a transaction, every per-article transaction after it was a savepoint,
+    # and a crash at article 200 lost the 199 readings before it and the record of what they cost
+    for n in range(4):
+        add_doc(conn, n)
+    with pytest.raises(ConnectionResetError):
+        brun.run(conn, args(sources="hibp,extract", force=False), getter=fake_get, llm=_CrashOnThird(), fx=NoFx())
+    conn.rollback()
+    assert q(conn, "select count(*) from breach_core.extractions")[0][0] == 2
+
+
+def test_an_article_without_a_publication_date_is_dated_by_its_capture(conn):
+    # a re-read of the archive would otherwise date a two-year-old article today and put it first on the list
+    add_doc(conn, 1, age_days=500)
+    brun.run(conn, args(reread_days=36500, **EXTRACT_ONLY), getter=fake_get, llm=_Naming(0.8, "Acme Widgets statement"), fx=NoFx())
+    assert q(conn, "select (current_date - first_public_date) between 499 and 501 from breach_core.incidents") == [(True,)]
+
+
+def test_one_refused_article_in_a_quiet_hour_is_not_a_dead_reader(conn):
+    add_doc(conn, 1)
+    rep = brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=_Failing("refused: content policy"), fx=NoFx())
+    e = _backlog_of(rep)
+    assert e["passed"] and not e["detail"]["reader_failed_every_call"]

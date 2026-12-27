@@ -10,7 +10,7 @@ reasoning is off, and every call stores model, provider, prompt hash, token coun
 An extraction is cached on (document sha256, prompt hash, model); changing either produces a
 new extraction row, never an overwrite.
 
-THE BUDGET IS ENFORCED BEFORE THE CALL, FROM THE DATABASE. The owner's cap is 50 EUR a month.
+THE BUDGET IS ENFORCED BEFORE THE CALL, FROM THE DATABASE. The owner's cap is 50 USD a month (MONTHLY_CAP_USD).
 The guard sums what breach_core.llm_calls says was spent this calendar month and today and
 refuses to call once either cap would be crossed. Measured 2026-10-14: the expected workload
 costs about 1-2 EUR a month, so hitting the cap means something is looping, and stopping is
@@ -30,6 +30,7 @@ import os
 import re
 import time
 import urllib.error
+import http.client
 import urllib.request
 from dataclasses import dataclass
 
@@ -137,7 +138,9 @@ class OpenRouter:
                     self._sleep(5 * (attempt + 1))
                     continue
                 return self._fail(last_err, t0)
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            # OSError and HTTPException: a connection reset or cut short while the answer is read is a
+            # failed call like any other, not a crash of the run
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, http.client.HTTPException) as e:
                 last_err = redact(f"{type(e).__name__}: {e}")
                 if attempt < 2:
                     self._sleep(5 * (attempt + 1))

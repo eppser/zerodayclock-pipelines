@@ -15,9 +15,9 @@ name: Breach pipeline
 #
 # THE READER IS CLAUDE HAIKU THROUGH OPENROUTER, CAPPED TWICE (ADR 0013). BREACH_LLM names the
 # provider; with it unset, or with no key, nothing is read and the run says why. An organisation
-# is named when the reader is at least 60% sure and quotes the sentence that says so. At most 40 documents a run are
-# read from the backlog, newest first, and zdc_breach.llm refuses any call that would cross the
-# owner's 50 EUR/month cap (or a daily slice of it) as recorded in breach_core.llm_calls.
+# is named when the reader is at least 60% sure and quotes the sentence that says so. Up to 250 documents a
+# run are read from the backlog, first readings before re-reads, newest first. zdc_breach.llm refuses any call that would cross the owner's 50 USD/month cap (or the 8 USD
+# daily cap set below) as recorded in breach_core.llm_calls.
 # A RUN FAILS WHEN ARTICLES HAVE WAITED MORE THAN 48 HOURS FOR A READER (extraction_backlog):
 # from 2026-10-21 to 2026-12-27 no article was read and every run was green.
 
@@ -126,6 +126,10 @@ jobs:
           BREACH_LLM: openrouter
           BREACH_LLM_MODEL: anthropic/claude-haiku-5.5
           BREACH_LLM_PROVIDERS: anthropic
+          # Raised from 1.6 for the archive re-read: a day of catching up costs about 3.6 USD (24 runs of
+          # 250 articles at 0.0006 USD), and reaching this cap would also stop FIRST readings that day.
+          # The monthly cap (50 USD, zdc_breach.llm) is unchanged and is the real limit.
+          BREACH_LLM_DAILY_CAP_USD: '8'
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           SOURCES: ${{ github.event.inputs.sources }}
           FORCE: ${{ github.event.inputs.force }}
@@ -147,10 +151,17 @@ jobs:
             python -m zdc_breach.run --backfill-leak-months "$BACKFILL" --report breach-backfill.json > /dev/null
             exit 0
           fi
+          # --reread-days 36500: every stored article is read once under the current prompt (owner decision
+          # 2026-12-27, ADR 0013). --max-docs 250 is about 22 minutes of reading (5.2 s an article, measured
+          # 2026-12-27), which leaves the rest of the 32-minute deadline to the sources before it and the CVE
+          # pass and rebuilds after it. First readings always go before re-reads, so the archive (10,337
+          # articles) takes about 42 hourly runs; after that the ceiling is idle. A later prompt change
+          # starts a full re-read again (about 6 USD); that is intended.
           python -m zdc_breach.run \
             ${SOURCES:+--sources "$SOURCES"} \
             $( [ "$FORCE" = "true" ] && echo --force ) \
             --sec-days "$SEC_DAYS" \
+            --max-docs 250 --reread-days 36500 \
             --deadline-minutes 32 \
             --trigger "${{ github.event_name }}" \
             --report breach-report.json

@@ -142,26 +142,28 @@ def extraction_backlog(cur, report=None) -> EvalResult:
     This counts the documents still due a reader (extract.BACKLOG_WHERE, the definition the
     backlog itself works from) that were captured more than BACKLOG_STALE_H hours ago. It reads the
     DATABASE, not this run's report, so it fires the same whether the reader is off, out of budget
-    or simply too slow. 48 hours: the hourly run reads --max-docs (40) documents, so a working
-    reader is never more than an hour or two behind; two days is a reader that has stopped.
+    or simply too slow. 48 hours: the hourly run takes first readings ahead of re-reads, so a working
+    reader is never more than an hour or two behind; two days is a reader that has stopped. Only the
+    re-read window comes from the report, so `reread_due` is what the run is working through.
 
     WHAT FAILS THE RUN, AND WHAT IS ONLY REPORTED (advisor review, ADR 0013):
       - a document NO main extractor has ever read, waiting more than 48 h: ERROR;
       - a reader that was called this run and failed every call: ERROR, whatever the backlog says -
         a dead key must not read as "nothing waiting";
-      - documents due a RE-read under a new prompt: reported. A prompt edit makes three weeks of
-        already-read documents due at once, and an alarm that fires on every prompt edit is one
+      - documents due a RE-read under a new prompt: reported. A prompt edit makes every
+        already-read document in the window due at once, and an alarm that fires on every prompt edit is one
         nobody reads;
       - documents the model failed on twice: reported, they are not waiting."""
     from . import extract            # the prompt hash of the model in use; llm.MODEL decides it
     from .llm import MODEL
     ph = extract.prompt_hash(MODEL)
+    extraction = (report or {}).get("extraction") or {}
     cur.execute("select count(*),"
                 "       count(*) filter (where d.captured_at < now() - make_interval(hours => %(h)s) and " + extract.NEVER_READ + "),"
                 "       count(*) filter (where not (" + extract.NEVER_READ + ")),"
                 "       min(d.captured_at) filter (where " + extract.NEVER_READ + ")"
                 "  from breach_raw.documents d where " + extract.BACKLOG_WHERE,
-                {"ph": ph, "h": BACKLOG_STALE_H})
+                {"ph": ph, "h": BACKLOG_STALE_H, "rd": extraction.get("reread_days", extract.REREAD_DAYS)})
     due, stale, reread, oldest = cur.fetchone()
     # from the failed calls outward: the other direction evaluates a count for every stored document
     cur.execute("""select count(*) from (
@@ -174,8 +176,9 @@ def extraction_backlog(cur, report=None) -> EvalResult:
     cur.execute("select max(created_at) from breach_core.extractions where ok")
     last = cur.fetchone()[0]
     llm = (report or {}).get("llm") or {}
-    dead = bool(llm.get("calls_failed")) and not llm.get("calls_ok")
-    why = ((report or {}).get("extraction") or {}).get("skipped")
+    # three, like run.READER_DOWN_AFTER: one article the model refuses, alone in a quiet hour, is not a dead reader
+    dead = (llm.get("calls_failed") or 0) >= 3 and not llm.get("calls_ok")
+    why = extraction.get("skipped")
     if stale:
         summary = (f"{stale} documents have waited more than {BACKLOG_STALE_H}h for a first reading "
                    f"({due} due in all, oldest captured {oldest:%Y-%m-%d}); "
