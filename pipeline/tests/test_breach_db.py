@@ -1239,3 +1239,27 @@ def test_an_accepted_naming_below_the_bar_cannot_be_stored(conn):
     with pytest.raises(Exception), conn.cursor() as cur:
         cur.execute("update breach_core.claims set value_num = 0.5 where field = 'victim'")
     conn.rollback()
+
+
+def test_naming_sentence_taken_from_the_title_passes_the_quote_recheck(conn):
+    # first production run, 2026-12-27: 11 accepted namings quoted the headline and quote_offsets_valid failed the run
+    add_doc(conn, 1)
+    rep = brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=_Naming(0.8, "Acme Widgets statement"), fx=NoFx())
+    assert q(conn, "select accepted from breach_core.claims where field = 'victim'") == [(True,)]
+    e = next(x for x in rep["evals"] if x["name"] == "quote_offsets_valid")
+    assert e["passed"] and e["detail"]["checked"] == 1
+
+
+def test_a_first_reading_comes_before_any_reread(conn):
+    # same run: 783 re-reads under the new prompt stood in front of two articles nobody had read
+    recent = [add_doc(conn, n) for n in (1, 2, 3)]
+    old = add_doc(conn, 4, age_days=60)
+    other = bextract.prompt_hash("some-other-model")
+    with conn.cursor() as cur:
+        cur.execute("""insert into breach_core.extractor_versions (extractor_id, kind, model_id, prompt_hash, schema_hash, active)
+                       values ('agent:some-other-model@y', 'llm', 'some-other-model', %s, %s, false)""", (other, bextract.SCHEMA_VERSION))
+        for sha in recent:
+            cur.execute("insert into breach_core.extractions (doc_sha256, extractor_id, output, ok) values (%s, 'agent:some-other-model@y', '{}', true)", (sha,))
+    conn.commit()
+    brun.run(conn, args(max_docs=1, **EXTRACT_ONLY), getter=fake_get, llm=FakeLLM(), fx=NoFx())
+    assert q(conn, "select doc_sha256 from breach_core.extractions where extractor_id like 'llm:%%'") == [(old,)]

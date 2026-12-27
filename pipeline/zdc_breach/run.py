@@ -804,6 +804,9 @@ def run_extraction(ctx, conn) -> dict:
                         where """ + extract.BACKLOG_WHERE + """
                         order by (select count(*) from breach_core.llm_calls c
                                    where c.doc_sha256 = d.doc_sha256 and c.prompt_hash = %(ph)s and not c.ok),
+                                 -- a first reading before any re-read: after a prompt change 783 re-reads stood
+                                 -- in front of two articles nobody had read, and the run was red for it
+                                 (case when """ + extract.NEVER_READ + """ then 0 else 1 end),
                                  d.captured_at desc limit %(n)s""", {"ph": ph, "n": ctx.args.max_docs})
         todo = cur.fetchall()
     done = 0
@@ -1016,7 +1019,7 @@ def file_output(ctx, cur, sha, text, output, ext_id, *, call_id=None, published=
         for c in ei.candidates:
             # The candidate's own basis wins when its sentence reports an attacker's claim.
             cb = c.basis if (c.basis == "threat_actor_claim" and not forced_basis) else basis
-            file_candidate(ctx, cur, inc, c, cb, source_id or "sec_8k", sha, extraction_id, as_of, text)
+            file_candidate(ctx, cur, inc, c, cb, source_id or "sec_8k", sha, extraction_id, as_of, text, title=title)
     return 1
 
 
@@ -1039,7 +1042,7 @@ def resolve_key(org: str) -> str:
     return norm_name(org)[:80]
 
 
-def file_candidate(ctx, cur, inc, c: extract.Candidate, basis, source_id, sha, extraction_id, as_of, text):
+def file_candidate(ctx, cur, inc, c: extract.Candidate, basis, source_id, sha, extraction_id, as_of, text, title=None):
     rep = ctx.report["claims"]
     rep["accepted" if c.accepted else "rejected"] += 1
     if not c.accepted:
@@ -1089,7 +1092,8 @@ def file_candidate(ctx, cur, inc, c: extract.Candidate, basis, source_id, sha, e
                        on conflict do nothing""",
                     (inc, str(c.value).upper(), c.cve_role or "mentioned", basis, inc, source_id, sha, value_text))
     if c.accepted and c.quote:
-        ctx.new_quotes.append((c.quote, text))
+        # a naming sentence may be the article's own title (extract._judge_victim): re-check it against both
+        ctx.new_quotes.append((c.quote, (title or "") + "\n" + text if c.field == "victim" else text))
 
 
 # ---------------------------------------------------------------------------------------------
