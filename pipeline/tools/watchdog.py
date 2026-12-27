@@ -230,8 +230,9 @@ def main() -> int:
         print()
         for c in sorted(charts, key=lambda c: c["state"] == "OK"):
             print(f"  {c['state']:<12} {c['chart']:<24} newest {c['newest'] or c['error'] or 'none'} (limit {c['max_days']}d)")
-        print(f"CHARTS: {len(charts) - len(stale)} of {len(charts)} current"
-              + (f" — STALE: {', '.join(c['chart'] for c in stale)}" if stale else ""))
+        behind = [c for c in charts if c["state"] != "OK"]
+        print(f"CHARTS: {len(charts) - len(behind)} of {len(charts)} current"
+              + (f"; behind: {', '.join(c['chart'] for c in behind)}" if behind else ""))
         print(f"DATABASE: {size / 1e9:.2f} GB — {size_st} (warn {DB_WARN_GB} GB, fail {DB_FAIL_GB} GB)")
     return 1 if bad or stale or size_st == "TOO LARGE" else 0
 
