@@ -12,8 +12,10 @@ from zdc_crowdsec.evals import ERROR, INFO, WARN, EvalResult
 #: What a healthy week looked like in the 2026-10-12 prototype, as floors far below it.
 #: A source under its floor answered but carried almost nothing: a renamed field, an
 #: expired key that returns 200 with an empty list, or a feed that stopped.
+#: VulnCheck was 2,000 until 2026-12-27: in the first week of December its file fell from 1.3 MB to 0.25 MB when it
+#: stopped listing botnet nodes and attack tooling. What is left (nearly all C2 servers) runs at 1,375-2,627 addresses.
 FLOORS = {"crowdsec": 10_000, "dshield": 5_000, "blocklist_de": 5_000, "cins": 5_000,
-          "vulncheck": 2_000, "threatfox": 300, "urlhaus": 200, "phishing_db": 1_000,
+          "vulncheck": 1_000, "threatfox": 300, "urlhaus": 200, "phishing_db": 1_000,
           "shodan": 100, "spamhaus_asndrop": 100, "spamhaus_drop": 100,
           "tor_exits": 300, "cloudflare": 1_000}
 #: Context sources: shown on the atlas, not scored. Below its floor one is a WARNING, not a block: the

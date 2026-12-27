@@ -42,7 +42,8 @@ DUMP_URL = "https://vulnerability.circl.lu/dumps/kev_entries.ndjson"
 #: the one thing this project never does — and it double-counts a sensor we already
 #: ingest properly in obs_core. Measured 2026-09-01: 1,290 honeypot rows, 94% of which
 #: duplicated CVEs already present in obs_core.exploitation_observations.
-TELEMETRY_EVIDENCE = {"honeypot", "sinkhole"}
+#: `telemetry` (2026-12-27): SiberKapan, a Turkish honeypot and web-server sensor network CIRCL began relaying.
+TELEMETRY_EVIDENCE = {"honeypot", "sinkhole", "telemetry"}
 
 SIGNAL_MAP = {
     "confirmed_compromise": "confirmed_compromise",

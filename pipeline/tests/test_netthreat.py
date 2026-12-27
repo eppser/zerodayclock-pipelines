@@ -476,6 +476,13 @@ def test_volume_floor_counts_a_source_that_recorded_nothing():
     assert not r.passed and "dshield 0" in r.summary
 
 
+def test_vulncheck_floor_accepts_its_smaller_december_file_but_not_a_broken_one():
+    from zdc_netthreat import evals as ev
+    ok = {s: f * 2 for s, f in ev.FLOORS.items()}
+    assert ev.check_volume_floors({**ok, "vulncheck": 1_375}).passed        # 2026-12-15, C2 servers only
+    assert not ev.check_volume_floors({**ok, "vulncheck": 403}).passed      # 2026-12-07, a part-filled file
+
+
 def test_an_empty_context_source_warns_and_does_not_block():
     from zdc_netthreat import evals as ev
     assert "shadowserver_country" not in ev.FLOORS

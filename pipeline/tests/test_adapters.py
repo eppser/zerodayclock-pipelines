@@ -208,6 +208,15 @@ class TestCircl:
         assert not [o for o in result.observations if o.upstream_source == "shadowserver"]
         assert not [o for o in result.observations if o.evidence_type in ("honeypot", "sinkhole")]
 
+    def test_a_sensor_feed_typed_telemetry_is_dropped_too(self, circl_body):
+        """SiberKapan (2026-12-27): the same sensor sightings as a honeypot, under a new type name."""
+        body = circl_body.replace(b'"honeypot"', b'"telemetry"')
+        assert body != circl_body
+        result = self.collect(body)
+        assert result.error is None and result.observations
+        assert not [o for o in result.observations if o.evidence_type == "telemetry"]
+        assert len(result.observations) == len(self.collect(circl_body).observations)
+
     def test_reviewed_evidence_types_still_pass_through(self, circl_body):
         """The filter must drop telemetry only — not every entry that carries evidence."""
         result = self.collect(circl_body)

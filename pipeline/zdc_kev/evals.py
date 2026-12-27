@@ -293,7 +293,7 @@ def check_no_telemetry_in_kev(conn) -> EvalResult:
     with conn.cursor() as cur:
         cur.execute(
             """select coalesce(string_agg(distinct evidence_type, ', '), '')
-                 from core.kev_entries where evidence_type in ('honeypot', 'sinkhole')"""
+                 from core.kev_entries where evidence_type in ('honeypot', 'sinkhole', 'telemetry')"""
         )
         known = cur.fetchone()[0]
         cur.execute(
