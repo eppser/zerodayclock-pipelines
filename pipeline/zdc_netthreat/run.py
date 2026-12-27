@@ -542,6 +542,22 @@ def score_v2_week(conn, week: dt.date, counts: dict, nets: dict, total_routed: i
 
 
 # =========================================================================== main
+def prebuild_atlas(conn) -> bool:
+    """Build the page's stored document now. A run's start and its finish each discard it (0140), and the next visitor
+    then rebuilt it inside the API's 8 s limit: a build slower than that stored nothing and the page answered 502
+    (seen 2026-12-27). Never fails the run: without it the page builds the document as before."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute("select public.netthreat_atlas() is not null")
+            built = bool(cur.fetchone()[0])
+        conn.commit()
+        return built
+    except psycopg.Error as exc:
+        conn.rollback()
+        log.warning("the atlas document was not pre-built: %s", type(exc).__name__)
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="zdc-netthreat")
     ap.add_argument("--week", help="Monday of the ISO week to collect/score (default: last complete week)")
@@ -599,6 +615,7 @@ def main(argv: list[str] | None = None) -> int:
     run_id = runs_db.start_run(conn, PIPELINE, "incremental" if args.score_only else "full", args.trigger,
                                os.environ.get("GITHUB_SHA"))
     conn.commit()
+    prebuild_atlas(conn)
     results = []
     try:
         if not args.score_only:
@@ -671,12 +688,14 @@ def main(argv: list[str] | None = None) -> int:
                            entries_inserted=report.get("score", {}).get("networks", 0),
                            notes={"score": report.get("score"), "score_v2": report.get("score_v2"), "no_write": args.no_write})
         conn.commit()
+        prebuild_atlas(conn)
     except Exception as exc:  # noqa: BLE001
         msg = redact(f"{type(exc).__name__}: {exc}")
         log.error("run failed: %s", msg)
         conn.rollback()
         runs_db.finish_run(conn, run_id, ok=False, error=msg)
         conn.commit()
+        prebuild_atlas(conn)
         report.update({"ok": False, "error": msg})
         _write(args.report, report)
         return 1

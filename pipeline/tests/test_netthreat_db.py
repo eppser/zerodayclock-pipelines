@@ -468,3 +468,21 @@ def test_an_abandoned_run_row_is_closed(db, monkeypatch):
 
 def test_a_week_not_yet_over_is_refused(db):
     assert nrun.main(["--week", "2030-01-14"]) == 2          # utc_today() is that Monday
+
+
+def test_the_run_leaves_the_page_s_document_built(db, monkeypatch):
+    """The first visitor after a run must not have to build it inside the API's 8 s limit (2026-12-27)."""
+    _tiny_week(monkeypatch)
+    assert nrun.main(["--week", WEEK.isoformat()]) == 0
+    with psycopg.connect(DSN) as c:
+        assert c.execute("""select (select run_key from net_derived.atlas_doc_cache)
+                                 = (select max(started_at)::text || '|' || max(finished_at)::text
+                                      from raw.pipeline_runs where pipeline = 'netthreat')""").fetchone()[0]
+
+
+def test_a_document_that_cannot_be_built_does_not_fail_the_run(db):
+    with psycopg.connect(DSN) as c:
+        c.execute("set statement_timeout = '1ms'")
+        c.commit()
+        assert nrun.prebuild_atlas(c) is False
+        c.execute("set statement_timeout = 0")   # the connection is usable again
