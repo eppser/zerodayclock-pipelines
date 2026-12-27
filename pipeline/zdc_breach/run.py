@@ -1102,7 +1102,7 @@ def file_candidate(ctx, cur, inc, c: extract.Candidate, basis, source_id, sha, e
                     (inc, str(c.value).upper(), c.cve_role or "mentioned", basis, inc, source_id, sha, value_text))
     if c.accepted and c.quote:
         # a naming sentence may be the article's own title (extract._judge_victim): re-check it against both
-        ctx.new_quotes.append((c.quote, (title or "") + "\n" + text if c.field == "victim" else text))
+        ctx.new_quotes.append((c.quote, text, title if c.field == "victim" else None))
 
 
 # ---------------------------------------------------------------------------------------------

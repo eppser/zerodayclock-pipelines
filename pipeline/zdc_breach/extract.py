@@ -539,10 +539,17 @@ def _confidence(v) -> float | None:
     return f if 0 <= f <= 1 else None
 
 
+def quote_in_title(quote: str, title: str | None) -> bool:
+    """A naming sentence may be the article's own headline. Case is ignored: the reader writes
+    '1Password' where the feed's title says '1password'. The gate and the after-storage re-check
+    (evals.quote_offsets_valid) both use this, so they cannot disagree."""
+    return bool(title) and len(grounding.norm(quote)) >= 12 and grounding.norm(quote).lower() in grounding.norm(title).lower()
+
+
 def _judge_victim(c: Candidate, document: str, title: str | None, basis: str) -> str | None:
     if not c.quote.strip():
         return "no_victim_quote"
-    in_title = bool(title) and len(grounding.norm(c.quote)) >= 12 and grounding.norm(c.quote).lower() in grounding.norm(title).lower()
+    in_title = quote_in_title(c.quote, title)
     if not (grounding.quote_in_document(c.quote, document) or in_title):
         return "quote_not_in_document"
     # 0122: an article saying attackers claimed it does not name a victim. Either the model says the whole

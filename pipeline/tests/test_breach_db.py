@@ -1356,3 +1356,11 @@ def test_one_refused_article_in_a_quiet_hour_is_not_a_dead_reader(conn):
     rep = brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=_Failing("refused: content policy"), fx=NoFx())
     e = _backlog_of(rep)
     assert e["passed"] and not e["detail"]["reader_failed_every_call"]
+
+
+def test_a_headline_quoted_in_another_case_passes_the_quote_recheck(conn):
+    # first archive run, 2026-12-27: 1 of 553 accepted quotes was the title with one letter's case changed
+    add_doc(conn, 1)
+    rep = brun.run(conn, args(**EXTRACT_ONLY), getter=fake_get, llm=_Naming(0.8, "ACME Widgets Statement"), fx=NoFx())
+    assert q(conn, "select accepted from breach_core.claims where field = 'victim'") == [(True,)]
+    assert next(x for x in rep["evals"] if x["name"] == "quote_offsets_valid")["passed"]

@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from zdc_crowdsec.evals import ERROR, INFO, WARN, EvalResult
 
-from . import grounding
+from . import extract, grounding
 
 
 def sources_answered(report) -> EvalResult:
@@ -118,7 +118,8 @@ def records_parse(report) -> EvalResult:
 def quote_offsets_valid(new_quotes) -> EvalResult:
     """Every claim accepted this run: its quote is in its document. Re-checked here, after
     storage, so a bug between the gate and the database cannot slip a quote through."""
-    bad = sum(1 for q, doc in new_quotes if not grounding.quote_in_document(q, doc))
+    bad = sum(1 for q, doc, *title in new_quotes
+              if not (grounding.quote_in_document(q, doc) or extract.quote_in_title(q, title[0] if title else None)))
     return EvalResult("quote_offsets_valid", ERROR, bad == 0,
                       f"{len(new_quotes)} accepted quotes re-checked, {bad} not found in their document",
                       {"checked": len(new_quotes), "bad": bad})
