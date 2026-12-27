@@ -61,6 +61,7 @@ scan_pressure_mix
 severity_predictiveness
 signatories_public
 signatory_count
+source_overlap
 technology_categories
 technology_cohorts
 technology_coverage

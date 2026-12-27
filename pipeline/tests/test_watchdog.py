@@ -147,3 +147,20 @@ class TestCountedModes:
             [exp("netthreat", 200)], {"raw.pipeline_runs": [("netthreat", ago(2), ago(2))]},
             counted=[("netthreat", "raw.pipeline_runs", ["full"])], counted_ok=ago(30)))
         assert state_of(rows, "netthreat") == "OK"
+
+
+class TestChartFreshness:
+    """A green pipeline does not prove its chart is current (the overlap grid, 2026-12-27)."""
+
+    def test_states(self):
+        from datetime import date
+        today = date(2026, 12, 27)
+        assert watchdog.chart_state(date(2026, 12, 20), today, 7) == "OK"
+        assert watchdog.chart_state(date(2026, 12, 19), today, 7) == "STALE"
+        assert watchdog.chart_state(None, today, 7) == "NO DATA"
+        assert watchdog.chart_state(date(2026, 11, 9), today, 17, blocking=False) == "OLD"
+
+    def test_every_chart_has_a_limit_and_a_unique_name(self):
+        names = [c[0] for c in watchdog.CHARTS]
+        assert len(names) == len(set(names)) and all(c[2] > 0 for c in watchdog.CHARTS)
+        assert [c[0] for c in watchdog.CHARTS if not c[3]] == ["Threat atlas, countries"]

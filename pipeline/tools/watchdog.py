@@ -147,6 +147,56 @@ def db_size(conn) -> int:
         return int(cur.fetchone()[0])
 
 
+#: CHART FRESHNESS (owner, 2026-12-27: every chart must stay current). A pipeline can pass while the table behind a chart
+#: stands still: the About page's overlap grid was 11 weeks old with every run green. So the newest data point of each
+#: chart is checked too. (chart, query for its newest date, most days it may be old, does a stale one fail the run).
+#: Limits allow for the period the chart waits to close: a weekly chart shows the last FULL week.
+CHARTS = [
+    ("KEV listings", "select max(first_kev_date) from derived.kev_consolidated", 7, True),
+    ("CVE / KEV weekly", "select max(week_start) from derived.corpus_weekly", 16, True),
+    ("Scanning, daily", "select max(observed_on) from derived.cve_scanning_daily", 7, True),
+    ("Scanning by age", "select max(obs_window_end) from derived.scan_age_mix_combined", 40, True),
+    ("Pressure index", "select max(period_end) from derived.pressure_index", 45, True),
+    ("Patch window", "select max(period_end) from derived.patch_window_cohorts", 45, True),
+    ("Patch scorecard", "select max(month) from derived.patch_prioritisation", 75, True),
+    ("Technology", "select max(censored_at) from derived.technology_cohorts", 4, True),
+    ("Source overlap", "select max(censored_at) from derived.source_overlap", 4, True),
+    ("Breach list", "select max(seen_date) from public.breach_victims", 4, True),
+    ("Breach running total", "select max(r2_built_at)::date from breach_core.r2_victims_shadow", 10, True),
+    ("Threat atlas", "select max(week_start) from net_derived.fits_v2", 17, True),
+    ("Agentic C2", "select max(day) from aof_derived.network_day", 4, True),
+    # Shadowserver's dashboard refuses GitHub's runners most weeks; the atlas shows and dates the last good week.
+    ("Threat atlas, countries", "select max(f.week_start) from net_raw.country_counts c join net_raw.fetches f "
+                                "using (fetch_id)", 17, False),
+]
+
+
+def chart_state(newest, today, max_days: int, blocking: bool = True) -> str:
+    if newest is not None and (today - newest).days <= max_days:
+        return "OK"
+    return ("NO DATA" if newest is None else "STALE") if blocking else "OLD"
+
+
+def chart_freshness(conn, charts=None) -> list[dict]:
+    """The newest data point behind each chart. A query that fails is a finding, not a crash of the report."""
+    out = []
+    for chart, sql, max_days, blocking in (CHARTS if charts is None else charts):
+        newest, error = None, None
+        try:
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute("set local statement_timeout = '60s'")
+                cur.execute(sql)
+                newest = cur.fetchone()[0]
+                cur.execute("select current_date")
+                today = cur.fetchone()[0]
+            state = chart_state(newest, today, max_days, blocking)
+        except psycopg.Error as e:
+            state, error = "UNREADABLE", type(e).__name__
+        out.append({"chart": chart, "state": state, "newest": newest.isoformat() if newest else None,
+                    "max_days": max_days, "error": error})
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", action="store_true")
@@ -160,11 +210,13 @@ def main() -> int:
     with psycopg.connect(dsn, connect_timeout=60) as conn:
         rows = collect(conn)
         size = db_size(conn)
+        charts = chart_freshness(conn)
     size_st = size_state(size)
 
     bad = [r for r in rows if r["state"] in ("OVERDUE", "NEVER RAN", "UNREGISTERED")]
+    stale = [c for c in charts if c["state"] not in ("OK", "OLD")]
     if args.json:
-        print(json.dumps({"ok": not bad and size_st != "TOO LARGE", "pipelines": rows,
+        print(json.dumps({"ok": not bad and not stale and size_st != "TOO LARGE", "pipelines": rows, "charts": charts,
                           "database": {"bytes": size, "state": size_st}}, indent=2))
     else:
         print(render(rows))
@@ -175,8 +227,13 @@ def main() -> int:
             print(f"\nRESULT: {len(bad)} pipeline(s) not running as expected")
         else:
             print(f"RESULT: OK — {len(rows)} pipeline(s) within their expected cadence")
+        print()
+        for c in sorted(charts, key=lambda c: c["state"] == "OK"):
+            print(f"  {c['state']:<12} {c['chart']:<24} newest {c['newest'] or c['error'] or 'none'} (limit {c['max_days']}d)")
+        print(f"CHARTS: {len(charts) - len(stale)} of {len(charts)} current"
+              + (f" — STALE: {', '.join(c['chart'] for c in stale)}" if stale else ""))
         print(f"DATABASE: {size / 1e9:.2f} GB — {size_st} (warn {DB_WARN_GB} GB, fail {DB_FAIL_GB} GB)")
-    return 1 if bad or size_st == "TOO LARGE" else 0
+    return 1 if bad or stale or size_st == "TOO LARGE" else 0
 
 
 if __name__ == "__main__":

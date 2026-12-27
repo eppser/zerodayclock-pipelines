@@ -213,6 +213,8 @@ def _run(args, conn, run_id: str, report: EvalReport) -> int:
         ("explorer_strata_rows", "derived.explorer_strata", db.rebuild_explorer_strata),
         ("cve_activity_rows", "derived.cve_activity_daily", db.rebuild_cve_activity),
         ("kev_lag_points_rows", "derived.kev_lag_points", db.rebuild_kev_lag_points),
+        # 0217, the About page's overlap grid: a hand-run snapshot until 2026-12-27.
+        ("source_overlap_rows", "derived.source_overlap", db.rebuild_source_overlap),
     ]
     rebuild_rows: dict[str, int] = {key: 0 for key, _, _ in REBUILDS}
     rebuild_errors: dict[str, str] = {}

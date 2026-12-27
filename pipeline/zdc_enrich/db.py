@@ -297,6 +297,18 @@ def _function_exists(conn, signature: str) -> bool:
         return bool(cur.fetchone()[0])
 
 
+def rebuild_source_overlap(conn, *, method_version: str, censored_at: date,
+                           run_id: str | None = None) -> int:
+    """Rebuild the About page's source-overlap grid (migration 0217). Its method is its own v1,
+    not the run's. GUARDED like rebuild_scan_pressure_mix: absent until 0217 is applied."""
+    if not _function_exists(conn, "derived.rebuild_source_overlap(text,date)"):
+        log.warning("derived.rebuild_source_overlap is not defined; skipped (0217 not applied)")
+        return 0
+    with conn.cursor() as cur:
+        cur.execute("select derived.rebuild_source_overlap('v1', %s)", (censored_at,))
+        return cur.fetchone()[0]
+
+
 def rebuild_scan_pressure_mix(conn, *, method_version: str, censored_at: date,
                               run_id: str | None = None) -> int:
     """Rebuild the two-network weekly scanning mix (Shadowserver + CrowdSec), migration 0086.

@@ -211,7 +211,8 @@ class _ScriptedConn:
 
 
 @pytest.mark.parametrize("fn", [db.rebuild_scan_pressure_mix, db.rebuild_scan_age_mix_crowdsec,
-                                db.rebuild_scan_pressure_combined, db.rebuild_scan_age_mix_combined])
+                                db.rebuild_scan_pressure_combined, db.rebuild_scan_age_mix_combined,
+                                db.rebuild_source_overlap])
 def test_crowdsec_rebuilds_are_harmless_before_their_migration(fn):
     """0086's rebuilds return 0 and call nothing when the function is not defined."""
     conn = _ScriptedConn(exists=False)
@@ -220,7 +221,8 @@ def test_crowdsec_rebuilds_are_harmless_before_their_migration(fn):
 
 
 @pytest.mark.parametrize("fn", [db.rebuild_scan_pressure_mix, db.rebuild_scan_age_mix_crowdsec,
-                                db.rebuild_scan_pressure_combined, db.rebuild_scan_age_mix_combined])
+                                db.rebuild_scan_pressure_combined, db.rebuild_scan_age_mix_combined,
+                                db.rebuild_source_overlap])
 def test_crowdsec_rebuilds_run_once_their_migration_exists(fn):
     conn = _ScriptedConn(exists=True, rows=7)
     assert fn(conn, method_version="v1", censored_at=None, run_id=None) == 7

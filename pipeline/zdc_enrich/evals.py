@@ -1109,6 +1109,7 @@ VIEW_BASE_TABLES = [
     ("public.cve_scanning_daily",    "derived.cve_scanning_daily"),
     ("public.epss_models",           "derived.epss_models"),
     ("public.kev_lag_points",        "derived.kev_lag_points"),
+    ("public.source_overlap",        "derived.source_overlap"),     # 0217
 ]
 
 
