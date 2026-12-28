@@ -1422,3 +1422,18 @@ def test_names_that_end_in_a_common_noun_are_still_names():
         assert not extract.not_a_name(n), n
     assert extract.not_a_name("Several credit unions") and extract.not_a_name("an unnamed hospital")
     assert extract._confidence(10 ** 400) is None
+
+
+def test_japanese_name_match_compiles_no_pattern_for_an_absent_name(monkeypatch):
+    """A headline is compared with every Japanese name on the list. A name that is not in the
+    headline at all must cost a substring test, not a compiled pattern: past 512 names re's cache
+    stops helping, and on 2026-12-28 this stage took the hourly run past its 50 minutes."""
+    assert normalize.cjk_contains("日本航空に不正アクセス", "日本航空")
+    assert not normalize.cjk_contains("全日本航空に不正アクセス", "日本航空")     # inside a longer name
+    assert not normalize.cjk_contains("日本航空電子工業", "日本航空")
+    assert not normalize.cjk_contains("日本航空", "")
+
+    def no_pattern(*a, **k):
+        raise AssertionError("a pattern was compiled for a name that is not in the headline")
+    monkeypatch.setattr(normalize.re, "search", no_pattern)
+    assert not normalize.cjk_contains("アスクルに不正アクセス", "日本航空")

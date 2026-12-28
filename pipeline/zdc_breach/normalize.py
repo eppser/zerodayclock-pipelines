@@ -61,7 +61,10 @@ _NAME_CHAR = "\u3005-\u3007\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff\u3400-\u4dbf\
 
 def cjk_contains(haystack: str, needle: str) -> bool:
     """needle occurs in haystack (both already normalised) as a whole Japanese name."""
-    if not needle:
+    if not needle or needle not in haystack:
+        # Plain containment first: a pattern is compiled only for a name that is there at all. Without
+        # it, matching every headline against every Japanese name compiles one pattern per pair once
+        # the names outnumber re's cache of 512, and a run spends half an hour here.
         return False
     return bool(re.search("(?<![" + _NAME_CHAR + "])" + re.escape(needle) + "(?![" + _NAME_CHAR + "])", haystack))
 
